@@ -1990,7 +1990,7 @@ static int MSThermalLevel(void) {
     return v;
 }
 /* GPU time per frame from the last GPU sample (every 30 s) and the pacing step it was taken at - smooth pacing reads it */
-static _Atomic double g_gpuFrameMs, g_gpuFrameAt; static _Atomic int g_gpuFramePace;
+static _Atomic double g_gpuFrameMs, g_gpuFrameAt, g_gpuPrevMs, g_gpuPrevAt; static _Atomic int g_gpuFramePace, g_gpuPrevPace;
 /* Hot phone (thermal serious or worse): menus at most MenuFPSHot (default 30) instead of MenuFPS - the pause menu,
    map and loading screens are where a throttling phone can cool down a little. */
 static double MSMenuCapT(void) {
@@ -4025,12 +4025,14 @@ static void MSSmoothFrame(double tOut) {                 /* render thread, after
                rate (GPU time <= 80 % of its frame time); critical: no tries. When not hot it tries as before (the GPU
                clocks down when it has room, so its busy time isn't a fair measure then). SmoothHotGate = NO: old way. */
             static int gate = -1; if (gate < 0) gate = MSCfgD(@"SmoothHotGate", 1) != 0;
-            double gms = g_gpuFrameMs, gAge = CACurrentMediaTime() - g_gpuFrameAt; BOOL fresh = gms > 0 && gAge < 45 && g_gpuFramePace == step;
+            /* both of the last two samples (one could catch a quiet moment: a 17 ms sample let a hot try through that failed) */
+            double nowT = CACurrentMediaTime(), gms = fmax(g_gpuFrameMs, g_gpuPrevMs);
+            BOOL fresh = g_gpuFrameMs > 0 && nowT - g_gpuFrameAt < 45 && g_gpuFramePace == step && g_gpuPrevMs > 0 && nowT - g_gpuPrevAt < 80 && g_gpuPrevPace == step;
             BOOL skip = gate && (th >= NSProcessInfoThermalStateCritical || (th >= NSProcessInfoThermalStateSerious && (!fresh || gms > 800.0 / higher)));
             if (skip) {
                 probeAt = tOut + 30;
                 static int ss; if (ss++ < 20) MSLogf(@"smooth pacing: not trying %d FPS - phone is %s, %@", higher, th >= NSProcessInfoThermalStateCritical ? "critical" : "hot",
-                                                     fresh ? [NSString stringWithFormat:@"GPU needs %.1f ms per frame (%d FPS allows %.1f)", gms, higher, 800.0 / higher] : @"no fresh GPU sample at this rate");
+                                                     fresh ? [NSString stringWithFormat:@"GPU needs %.1f ms per frame (%d FPS allows %.1f)", gms, higher, 800.0 / higher] : @"no two fresh GPU samples at this rate yet");
             } else { probing = 1; probeFrom = step; probeWins = 0; step = higher; why = [NSString stringWithFormat:@"smooth: trying %d FPS", higher]; }
         }
         n = late = 0; winStart = tOut;
@@ -5775,6 +5777,7 @@ static NSString *MSGPUSample(void) {                    /* progress thread: bloc
     busy += ce - cs;
     int pace = g_paceFPS;
     if (g_pointerLocked && pace > 0 && g_paceT > 0 && fabs(frames / (t1 - t0) - pace) < 0.15 * pace) {   /* gameplay, held to a step and keeping it */
+        g_gpuPrevMs = g_gpuFrameMs; g_gpuPrevPace = g_gpuFramePace; g_gpuPrevAt = g_gpuFrameAt;
         g_gpuFrameMs = 1000 * busy / frames; g_gpuFramePace = pace; g_gpuFrameAt = CACurrentMediaTime();
     }
     return [NSString stringWithFormat:@"gpu: busy %.0f%% of the last second (%.1f ms per frame, %lld frames, %d command buffers)%@",
@@ -6032,6 +6035,17 @@ static NSString *MSPoolUsage(void) {
     }
     return m;
 }
+/* charging or not, in the progress line: a phone on the charger is warm before the game does anything, so a HOT
+   reading on the charger says little about the game. UIDevice is read on the main thread, every 5 s. */
+static _Atomic int g_battState = -1; static _Atomic float g_battLevel = -1;
+static NSString *MSPowerText(void) {
+    static BOOL on; if (!on) { on = YES; MSMainAsync(^{ UIDevice.currentDevice.batteryMonitoringEnabled = YES; }); }
+    MSMainAsync(^{ g_battState = (int)UIDevice.currentDevice.batteryState; g_battLevel = UIDevice.currentDevice.batteryLevel; });
+    int st = g_battState; float lv = g_battLevel; static int lastSt = -2;
+    if (st != lastSt && st >= 0) { if (lastSt != -2 || st != UIDeviceBatteryStateUnplugged) MSLogf(@"power: %s", st == UIDeviceBatteryStateCharging ? "charging" : st == UIDeviceBatteryStateFull ? "on the charger (full)" : st == UIDeviceBatteryStateUnplugged ? "on battery" : "unknown"); lastSt = st; }
+    NSString *lvl = lv >= 0 ? [NSString stringWithFormat:@" %.0f%%", lv * 100] : @"";
+    return st == UIDeviceBatteryStateCharging ? [@", CHARGING" stringByAppendingString:lvl] : st == UIDeviceBatteryStateFull ? @", ON CHARGER (full)" : st == UIDeviceBatteryStateUnplugged ? [@", battery" stringByAppendingString:lvl] : @"";
+}
 static void MSStartReadProgress(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -6063,9 +6077,9 @@ static void MSStartReadProgress(void) {
             if (tick % 10 == 9) {
                 mbps = (b - b5) / 5.0 / 1048576.0;
                 if (b != b5 || quiet++ % 6 == 0)
-                    MSLogf(@"progress: %.0f s, %.2f GB read in %lld reads, %.1f MB/s, last read %.0f s ago, CPU %.0f%%, memory %.0f MB (%.0f MB left), %lld frames, %.0f FPS, mouse gate %d, main queue lag %.1f s, thermal %s, yields %lld/s (%lld slept)%@",
+                    MSLogf(@"progress: %.0f s, %.2f GB read in %lld reads, %.1f MB/s, last read %.0f s ago, CPU %.0f%%, memory %.0f MB (%.0f MB left), %lld frames, %.0f FPS, mouse gate %d, main queue lag %.1f s, thermal %s, yields %lld/s (%lld slept)%@%@",
                            now - t0, b / 1073741824.0, c, mbps, idle, cpuPct, mem, avail / 1048576.0, fr, fps, MSMouseGate(), g_mqAsked > g_mqBeat ? now - g_mqAsked : 0.0, MSThermal(), MSYieldRate(0), MSYieldRate(1),
-                           NSProcessInfo.processInfo.lowPowerModeEnabled ? @", LOW POWER MODE" : @"");
+                           NSProcessInfo.processInfo.lowPowerModeEnabled ? @", LOW POWER MODE" : @"", MSPowerText());
                 static int diag = -1; if (diag < 0) diag = [MSConfig()[@"Diagnostics"] boolValue];
                 if (tick % 60 == 29 && fr > 300) { NSString *g = MSGPUSample(); if (g) MSLogf(@"%@", g); NSString *pm = MSPassMergeStats(); if (pm) MSLogf(@"%@", pm); }
                 if (tick % 60 == 59 && fr > 60) MSLogf(@"threads (CPU over the last 30 s): %@", MSThreadCPUReport());
