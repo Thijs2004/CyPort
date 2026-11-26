@@ -95,7 +95,7 @@ static _Atomic BOOL g_inBackground;
 static NSHashTable *g_audioEngines;
 static BOOL MSMacOS26On(void); static int g_mac26;
 static _Atomic BOOL g_smoothStop;              /* frame generation went on while playing: smooth pacing stops now */
-static void MSAudioSessionSetup(const char *why);
+static void MSAudioSessionSetup(const char *why); static void MSAudioBufferRecheck(void); static NSString *MSPSOReport(void);
 extern void _dispatch_main_queue_callback_4CF(void *msg);
 static void MSMainAsync(dispatch_block_t b) { CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, b); CFRunLoopWakeUp(CFRunLoopGetMain()); }
 /* Game on its own thread (GameThread, default on; start screen "Smooth controls"). The Mac game runs its whole loop on
@@ -1982,10 +1982,22 @@ static void MSPaceSet(int fps, NSString *why) {
  * 60, 0 = off) when the game's own cap is faster; the screen drops to 60 Hz too. Gameplay keeps the game's / smooth
  * pacing's frame rate. */
 static _Atomic double g_gameMinDur;
+/* thermal state, read from iOS at most every 0.5 s (callers run every frame, on several threads) */
+static int MSThermalLevel(void) {
+    static _Atomic double at = -1; static _Atomic int v;
+    double now = CACurrentMediaTime();
+    if (now - at > 0.5) { at = now; v = (int)NSProcessInfo.processInfo.thermalState; }
+    return v;
+}
+/* GPU time per frame from the last GPU sample (every 30 s) and the pacing step it was taken at - smooth pacing reads it */
+static _Atomic double g_gpuFrameMs, g_gpuFrameAt; static _Atomic int g_gpuFramePace;
+/* Hot phone (thermal serious or worse): menus at most MenuFPSHot (default 30) instead of MenuFPS - the pause menu,
+   map and loading screens are where a throttling phone can cool down a little. */
 static double MSMenuCapT(void) {
-    static double t = -1;
-    if (t < 0) { double f = MSCfgD(@"MenuFPS", 60); t = f >= 10 ? 1.0 / f : 0; }
-    return t;
+    static double t = -1, th = -1;
+    if (t < 0) { double f = MSCfgD(@"MenuFPS", 60), fh = MSCfgD(@"MenuFPSHot", 30); t = f >= 10 ? 1.0 / f : 0; th = fh >= 10 ? 1.0 / fh : t; }
+    if (t <= 0 || th <= t || MSThermalLevel() < NSProcessInfoThermalStateSerious) return t;
+    return th;
 }
 static double MSPaceNow(void) {                      /* the frame time CyPort holds the game to right now (0 = none) */
     double T = g_paceT, m = MSMenuCapT();
@@ -1995,8 +2007,8 @@ static double MSPaceNow(void) {                      /* the frame time CyPort ho
 }
 static void MSPaceWait(void) {                      /* nextDrawable, on the game's render thread */
     double T = MSPaceNow(); static __thread uint64_t next;
-    static int menu = -1, said; int nowMenu = T > 0 && T != g_paceT;
-    if (nowMenu != menu) { if (menu >= 0 && said++ < 30) MSLogf(@"frame pacing: %@", nowMenu ? [NSString stringWithFormat:@"menu - at most %.0f FPS", 1 / T] : (g_pointerLocked ? @"gameplay - menu cap off" : @"menu cap not needed (the game's own cap is lower)")); menu = nowMenu; }
+    static int menu = -1, said; int nowMenu = T > 0 && T != g_paceT ? (int)lround(1 / T) : 0;
+    if (nowMenu != menu) { if (menu >= 0 && said++ < 30) MSLogf(@"frame pacing: %@", nowMenu ? [NSString stringWithFormat:@"menu - at most %d FPS%s", nowMenu, MSThermalLevel() >= NSProcessInfoThermalStateSerious ? " (phone is hot)" : ""] : (g_pointerLocked ? @"gameplay - menu cap off" : @"menu cap not needed (the game's own cap is lower)")); menu = nowMenu; }
     if (T <= 0) { next = 0; return; }
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
     uint64_t per = (uint64_t)(T * 1e9 * tb.denom / tb.numer), early = (uint64_t)(0.0007 * 1e9 * tb.denom / tb.numer);
@@ -3986,7 +3998,13 @@ static void MSSmoothFrame(double tOut) {                 /* render thread, after
     }
     last = tOut; if (!winStart) winStart = tOut;
     int was = step; NSString *why = nil;
-    if (tOut - winStart >= 1 && n >= 10) {
+    /* the phone cooled down (hot -> not hot): try the next step up soon instead of after a long back-off */
+    int th = MSThermalLevel(); static int lastTh;
+    if (lastTh >= NSProcessInfoThermalStateSerious && th < NSProcessInfoThermalStateSerious && step < top) { backoff = 20; if (!probing && probeAt > tOut + 10) probeAt = tOut + 10; }
+    lastTh = th;
+    /* a try that is clearly failing ends after half a second (each failed try is visible judder) */
+    BOOL failFast = probing && tOut - winStart >= 0.5 && n >= 10 && late > 0.4 * n;
+    if ((tOut - winStart >= 1 && n >= 10) || failFast) {
         double frac = (double)late / n;
         if (probing) {
             if (frac > 0.08) { step = probeFrom; probing = 0; backoff = fmin(backoff * 2, 160); probeAt = tOut + backoff;
@@ -4002,7 +4020,18 @@ static void MSSmoothFrame(double tOut) {                 /* render thread, after
         } else badWins = 0;
         if (!probing && step < top && probeAt > 0 && tOut >= probeAt) {
             int higher = top; for (int i = 3; i >= 0; i--) if (steps[i] > step && steps[i] <= top && maxHz % steps[i] == 0) { higher = steps[i]; break; }
-            probing = 1; probeFrom = step; probeWins = 0; step = higher; why = [NSString stringWithFormat:@"smooth: trying %d FPS", higher];
+            /* Hot phone: logs showed every try failing (57-82 % late), each one a second of judder. While thermal is
+               serious, only try when the last GPU sample (at this step, under 45 s old) leaves room for the higher
+               rate (GPU time <= 80 % of its frame time); critical: no tries. When not hot it tries as before (the GPU
+               clocks down when it has room, so its busy time isn't a fair measure then). SmoothHotGate = NO: old way. */
+            static int gate = -1; if (gate < 0) gate = MSCfgD(@"SmoothHotGate", 1) != 0;
+            double gms = g_gpuFrameMs, gAge = CACurrentMediaTime() - g_gpuFrameAt; BOOL fresh = gms > 0 && gAge < 45 && g_gpuFramePace == step;
+            BOOL skip = gate && (th >= NSProcessInfoThermalStateCritical || (th >= NSProcessInfoThermalStateSerious && (!fresh || gms > 800.0 / higher)));
+            if (skip) {
+                probeAt = tOut + 30;
+                static int ss; if (ss++ < 20) MSLogf(@"smooth pacing: not trying %d FPS - phone is %s, %@", higher, th >= NSProcessInfoThermalStateCritical ? "critical" : "hot",
+                                                     fresh ? [NSString stringWithFormat:@"GPU needs %.1f ms per frame (%d FPS allows %.1f)", gms, higher, 800.0 / higher] : @"no fresh GPU sample at this rate");
+            } else { probing = 1; probeFrom = step; probeWins = 0; step = higher; why = [NSString stringWithFormat:@"smooth: trying %d FPS", higher]; }
         }
         n = late = 0; winStart = tOut;
     }
@@ -5744,6 +5773,10 @@ static NSString *MSGPUSample(void) {                    /* progress thread: bloc
     double busy = 0, cs = iv[0][0], ce = iv[0][1];
     for (int i = 1; i < n; i++) { if (iv[i][0] > ce) { busy += ce - cs; cs = iv[i][0]; ce = iv[i][1]; } else if (iv[i][1] > ce) ce = iv[i][1]; }
     busy += ce - cs;
+    int pace = g_paceFPS;
+    if (g_pointerLocked && pace > 0 && g_paceT > 0 && fabs(frames / (t1 - t0) - pace) < 0.15 * pace) {   /* gameplay, held to a step and keeping it */
+        g_gpuFrameMs = 1000 * busy / frames; g_gpuFramePace = pace; g_gpuFrameAt = CACurrentMediaTime();
+    }
     return [NSString stringWithFormat:@"gpu: busy %.0f%% of the last second (%.1f ms per frame, %lld frames, %d command buffers)%@",
             100 * busy / (t1 - t0), 1000 * busy / frames, frames, n, MSGPUBreakdown(frames)];
 }
@@ -6038,6 +6071,7 @@ static void MSStartReadProgress(void) {
                 if (tick % 60 == 59 && fr > 60) MSLogf(@"threads (CPU over the last 30 s): %@", MSThreadCPUReport());
                 if (tick % 60 == 59 && fr > 60) { NSString *rs = MSRenderWidthReport(); if (rs) MSLogf(@"%@", rs); }
                 if (tick % 60 == 59 && fr > 60) { NSString *sp = MSSpinReport(30); if (sp) MSLogf(@"%@", sp); }
+                if (tick % 60 == 59 && fr > 60) { NSString *ps = MSPSOReport(); if (ps) MSLogf(@"%@", ps); }
                 if (g_gcmCount) { static long long lm, lh; static long long lc; MSLogf(@"mouse: %lld motion events, %lld clicks, %lld pointer positions in the last 5 s (%s)", g_gcmMoves - lm, g_gcmClicks - lc, g_gcmHovers - lh, g_pointerLocked ? "gameplay" : "menu"); lm = g_gcmMoves; lh = g_gcmHovers; lc = g_gcmClicks; }
                 if (tick % 120 == 99 && fr > 1500) { NSString *ws = MSSampleWorkers(); if (ws) MSLogf(@"worker samples: %@", ws); }
                 if (diag && tick % 20 == 19) MSLogf(@"pools:%@", MSPoolUsage());
@@ -6052,6 +6086,7 @@ static void MSStartReadProgress(void) {
                 saved = YES; [NSUserDefaults.standardUserDefaults setDouble:(double)b forKey:@"MacShimLoadBytes"];
                 MSLogf(@"game is drawing frames after %.0f s, %.2f GB read", now - t0, b / 1073741824.0);
             }
+            static BOOL audioChecked; if (framesSince && !audioChecked && now - framesSince > 20) { audioChecked = YES; MSAudioBufferRecheck(); }
             if (!g_stBg) continue;
             BOOL compact = framesSince && now - framesSince > 3;
             /* the game draws its own picture: switch to the overlay picked on the start screen right away (it used to wait
@@ -6394,8 +6429,54 @@ static id ms_newArchive(id self, SEL c, MTLBinaryArchiveDescriptor *d, NSError *
                                      r ? @"ok" : (e.localizedDescription ?: @"failed"));
     return r;
 }
+/* Shader compiles: the game never opens a binary archive on iOS (no "shader archive" line in any log), so its pipelines
+   come from Metal's own cache or are compiled when first used. Read only: each synchronous pipeline creation is timed
+   and every 30 s logged as "shaders: N pipelines made, M took over 4 ms (max X ms), slow ones on: <threads>" - to learn
+   whether hitches in the city are shader compiles. PipelineLog = NO leaves the methods alone. */
+static _Atomic long long g_psoN, g_psoSlow; static _Atomic double g_psoMs, g_psoMax;
+static os_unfair_lock g_psoLock = OS_UNFAIR_LOCK_INIT; static NSCountedSet *g_psoThreads;   /* names of threads with slow ones */
+static void MSPSONote(double t0) {
+    double ms = (CACurrentMediaTime() - t0) * 1000; g_psoN++; g_psoMs += ms;
+    if (ms <= 4) return;
+    g_psoSlow++; if (ms > g_psoMax) g_psoMax = ms;
+    char nm[64] = ""; pthread_getname_np(pthread_self(), nm, sizeof nm);
+    NSString *n = nm[0] ? @(nm) : (pthread_main_np() ? @"main" : @"unnamed");
+    os_unfair_lock_lock(&g_psoLock); if (!g_psoThreads) g_psoThreads = [NSCountedSet set]; if (g_psoThreads.count < 32) [g_psoThreads addObject:n]; else if ([g_psoThreads containsObject:n]) [g_psoThreads addObject:n]; os_unfair_lock_unlock(&g_psoLock);
+}
+static NSString *MSPSOReport(void) {
+    long long n = g_psoN; if (!n) return nil;
+    long long slow = g_psoSlow; double ms = g_psoMs, mx = g_psoMax; g_psoN = 0; g_psoSlow = 0; g_psoMs = 0; g_psoMax = 0;
+    os_unfair_lock_lock(&g_psoLock); NSCountedSet *ts = g_psoThreads; g_psoThreads = nil; os_unfair_lock_unlock(&g_psoLock);
+    NSArray *names = [ts.allObjects sortedArrayUsingComparator:^NSComparisonResult(id a, id b) { return [@([ts countForObject:b]) compare:@([ts countForObject:a])]; }];
+    NSMutableArray *parts = [NSMutableArray array]; for (NSString *s in names) { if (parts.count >= 4) break; [parts addObject:[NSString stringWithFormat:@"%@ x%lu", s, (unsigned long)[ts countForObject:s]]]; }
+    return [NSString stringWithFormat:@"shaders: in the last 30 s %lld pipelines made (%.0f ms in all), %lld took over 4 ms (max %.0f ms)%@", n, ms, slow, mx,
+            parts.count ? [@", slow ones on: " stringByAppendingString:[parts componentsJoinedByString:@", "]] : @""];
+}
+typedef id (*MSPSO2Fn)(id, SEL, id, NSError **) NS_RETURNS_RETAINED;
+typedef id (*MSPSO4Fn)(id, SEL, id, NSUInteger, void *, NSError **) NS_RETURNS_RETAINED;
+static IMP g_oPSO[5]; static __thread int t_psoDepth;   /* one variant may call another: time the outer call only */
+#define MS_PSO2(i) static id ms_pso##i(id self, SEL c, id d, NSError **e) NS_RETURNS_RETAINED; \
+    static id ms_pso##i(id self, SEL c, id d, NSError **e) { double t0 = CACurrentMediaTime(); t_psoDepth++; id r = ((MSPSO2Fn)g_oPSO[i])(self, c, d, e); if (!--t_psoDepth) MSPSONote(t0); return r; }
+#define MS_PSO4(i) static id ms_pso##i(id self, SEL c, id d, NSUInteger o, void *rf, NSError **e) NS_RETURNS_RETAINED; \
+    static id ms_pso##i(id self, SEL c, id d, NSUInteger o, void *rf, NSError **e) { double t0 = CACurrentMediaTime(); t_psoDepth++; id r = ((MSPSO4Fn)g_oPSO[i])(self, c, d, o, rf, e); if (!--t_psoDepth) MSPSONote(t0); return r; }
+MS_PSO2(0) MS_PSO4(1) MS_PSO2(2) MS_PSO4(3) MS_PSO4(4)
+static void MSHookPipelineTiming(Class D) {
+    if (MSCfgD(@"PipelineLog", 1) == 0) return;
+    const char *sels[5] = { "newRenderPipelineStateWithDescriptor:error:", "newRenderPipelineStateWithDescriptor:options:reflection:error:",
+                            "newComputePipelineStateWithFunction:error:", "newComputePipelineStateWithFunction:options:reflection:error:",
+                            "newComputePipelineStateWithDescriptor:options:reflection:error:" };
+    IMP imps[5] = { (IMP)ms_pso0, (IMP)ms_pso1, (IMP)ms_pso2, (IMP)ms_pso3, (IMP)ms_pso4 };
+    int n = 0;
+    for (int i = 0; i < 5; i++) {
+        Method m = class_getInstanceMethod(D, sel_registerName(sels[i])); if (!m || g_oPSO[i]) continue;
+        unsigned want = i == 0 || i == 2 ? 4 : 6; if (method_getNumberOfArguments(m) != want) continue;
+        g_oPSO[i] = method_setImplementation(m, imps[i]); n++;
+    }
+    MSLogf(@"shaders: timing %d of 5 pipeline calls", n);
+}
 static void MSAddMacAPIs(void) {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice(); if (!dev) { MSLogf(@"no Metal device!"); return; }
+    MSHookPipelineTiming(object_getClass(dev));
     Class D = object_getClass(dev);
     { Method m = class_getInstanceMethod(D, @selector(recommendedMaxWorkingSetSize));
       if (m) g_oWorkingSet = method_setImplementation(m, (IMP)ms_workingSet); }
@@ -6770,6 +6851,24 @@ static void MSAudioSessionSetup(const char *why) {
         ((double (*)(id, SEL))objc_msgSend)(s, NSSelectorFromString(@"sampleRate")), bufMs);
     MSLogf(@"audio (%s): %@%@ - %@%@%@", why, [cat substringFromIndex:22], opts ? @" + mix" : @"", silentOK ? @"plays in silent mode" : @"silent switch mutes the game",
            ok ? @"" : [NSString stringWithFormat:@", category failed: %@", e.localizedDescription], act ? @"" : [NSString stringWithFormat:@", activate failed: %@", e2.localizedDescription]);
+}
+/* The 1.6.1 log said "hardware buffer 10.0 ms (asked 20 ms)" - read right after setActive, before the game's audio
+   started. 20 s into the game: what iOS really uses now; if it is still under what was asked, ask once more (the
+   game's audio is running by then) and log what that gave. */
+static void MSAudioBufferRecheck(void) {
+    double bufMs = MSCfgD(@"AudioBufferMs", 20); if (bufMs <= 0) return;
+    Class c = NSClassFromString(@"AVAudioSession"); if (!c) return;
+    id s = ((id (*)(id, SEL))objc_msgSend)(c, NSSelectorFromString(@"sharedInstance"));
+    double (*getD)(id, SEL) = (double (*)(id, SEL))objc_msgSend;
+    double cur = getD(s, NSSelectorFromString(@"IOBufferDuration")) * 1000;
+    if (cur >= bufMs * 0.75) { MSLogf(@"audio: in game the hardware buffer is %.1f ms (asked %.0f ms)", cur, bufMs); return; }
+    NSError *e = nil;
+    BOOL ok = ((BOOL (*)(id, SEL, double, NSError **))objc_msgSend)(s, NSSelectorFromString(@"setPreferredIOBufferDuration:error:"), bufMs / 1000.0, &e);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        MSLogf(@"audio: in game the hardware buffer was %.1f ms, asked %.0f ms again%@ -> now %.1f ms (preferred %.1f ms)", cur, bufMs,
+               ok ? @"" : [NSString stringWithFormat:@" (failed: %@)", e.localizedDescription],
+               getD(s, NSSelectorFromString(@"IOBufferDuration")) * 1000, getD(s, NSSelectorFromString(@"preferredIOBufferDuration")) * 1000);
+    });
 }
 static void MSInstallBackgroundFreeze(void) {
     MSInstallAudioPools();
