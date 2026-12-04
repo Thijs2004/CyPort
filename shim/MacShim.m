@@ -3267,6 +3267,25 @@ __attribute__((constructor(102))) static void MSResolveFS(void) {
     k_fopen = (FILE *(*)(const char *, const char *))dlsym(RTLD_NEXT, "fopen"); k_access = (int (*)(const char *, int))dlsym(RTLD_NEXT, "access");
 }
 static NSMutableDictionary *g_caseCache; static os_unfair_lock g_caseLock = OS_UNFAIR_LOCK_INIT;
+/* Save files can be created, replaced or removed while the engine is running. Never
+   reuse a cached case-insensitive lookup (including a cached miss) inside saves. */
+static const char *MSSavePathSuffix(const char *path) {
+    if (!path) return NULL;
+    const char *base = "/CD Projekt Red/Cyberpunk 2077/saves";
+    const char *p = strcasestr(path, base);
+    if (p) {
+        const char *end = p + strlen(base);
+        if (!*end || *end == '/') return end;
+    }
+    if (!strncasecmp(path, "saves", 5) && (!path[5] || path[5] == '/')) return path + 5;
+    return NULL;
+}
+static _Atomic unsigned g_saveFSLogCount;
+static void MSNoteSaveResult(const char *fn, const char *path, BOOL failed, int err) {
+    const char *suffix = MSSavePathSuffix(path);
+    if (suffix && g_saveFSLogCount++ < 300)
+        MSLogf(@"save fs: %s saves%s [%zu chars] %s errno=%d", fn, suffix, strlen(path), failed ? "failed" : "ok", failed ? err : 0);
+}
 /* returns a malloc'd path that exists with different case, or NULL */
 static char *MSCaseFix(const char *path) {
     if (!path || !*path) return NULL;
@@ -3274,11 +3293,14 @@ static char *MSCaseFix(const char *path) {
         NSString *in = [NSString stringWithUTF8String:path]; if (!in) return NULL;
         if (![in isAbsolutePath]) in = [[NSFileManager.defaultManager currentDirectoryPath] stringByAppendingPathComponent:in];
         NSString *key = in.lowercaseString;
-        os_unfair_lock_lock(&g_caseLock);
-        if (!g_caseCache) g_caseCache = [NSMutableDictionary dictionary];
-        id hit = g_caseCache[key];
-        os_unfair_lock_unlock(&g_caseLock);
-        if (hit) return hit == NSNull.null ? NULL : strdup([hit fileSystemRepresentation]);
+        BOOL cacheable = MSSavePathSuffix(in.fileSystemRepresentation) == NULL;
+        if (cacheable) {
+            os_unfair_lock_lock(&g_caseLock);
+            if (!g_caseCache) g_caseCache = [NSMutableDictionary dictionary];
+            id hit = g_caseCache[key];
+            os_unfair_lock_unlock(&g_caseLock);
+            if (hit) return hit == NSNull.null ? NULL : strdup([hit fileSystemRepresentation]);
+        }
         NSArray *parts = in.pathComponents; NSString *cur = @"/"; BOOL changed = NO;
         for (NSUInteger i = 1; i < parts.count; i++) {
             NSString *want = parts[i], *next = [cur stringByAppendingPathComponent:want]; struct stat st;
@@ -3292,7 +3314,7 @@ static char *MSCaseFix(const char *path) {
             cur = next;
         }
         NSString *res = (cur && changed) ? cur : nil;
-        os_unfair_lock_lock(&g_caseLock); g_caseCache[key] = res ?: (id)NSNull.null; os_unfair_lock_unlock(&g_caseLock);
+        if (cacheable) { os_unfair_lock_lock(&g_caseLock); g_caseCache[key] = res ?: (id)NSNull.null; os_unfair_lock_unlock(&g_caseLock); }
         if (res) { static int n; if (n++ < 20) MSLogf(@"case fix: %s -> %@", path, res); }
         return res ? strdup(res.fileSystemRepresentation) : NULL;
     }
@@ -3316,7 +3338,10 @@ static void MSNotePath(const char *fn, const char *path) {
 #define MS_CASE_RETRY(CALL_ORIG, FAILED, CALL_FIXED) \
     MSNotePath(__func__, path); \
     __typeof__(CALL_ORIG) r = CALL_ORIG; \
-    if ((FAILED) && errno == ENOENT) { char *f = MSCaseFix(path); if (f) { r = CALL_FIXED; free(f); } else errno = ENOENT; } \
+    int resultErrno = errno; \
+    if ((FAILED) && resultErrno == ENOENT) { char *f = MSCaseFix(path); if (f) { r = CALL_FIXED; resultErrno = errno; free(f); } } \
+    MSNoteSaveResult(__func__, path, (FAILED), resultErrno); \
+    errno = resultErrno; \
     return r;
 DIR *ms_opendir(const char *path) __asm("_opendir");
 DIR *ms_opendir(const char *path) { MS_CASE_RETRY(k_opendir(path), !r, k_opendir(f)) }

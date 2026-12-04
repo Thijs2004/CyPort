@@ -25,7 +25,8 @@ echo "==> output folder: $OUT"
 [ -f "$GAME_APP/Contents/MacOS/Cyberpunk2077" ] || { echo "not found: $GAME_APP/Contents/MacOS/Cyberpunk2077"; exit 1; }
 rm -rf "$OUT/Payload" "$OUT"/*.ipa; mkdir -p "$APP/Frameworks"   # only our own outputs are cleared
 
-if [ "${REBUILD_SHIM:-0}" = "1" ] || [ ! -f "$HERE/prebuilt/libMacShim.dylib" ]; then
+# This fork contains source-only save changes; its upstream prebuilt shim is not updated.
+if [ "${REBUILD_SHIM:-1}" = "1" ] || [ ! -f "$HERE/prebuilt/libMacShim.dylib" ]; then
   command -v clang >/dev/null || { echo "Xcode command line tools required: xcode-select --install"; exit 1; }
 # ---- find an iOS SDK: $SDK, Xcode, Theos, or download the standalone iPhoneOS 16.5 SDK (no Xcode needed)
 find_sdk() {
@@ -56,7 +57,7 @@ SWIFT_OBJ=""; SWIFT_LD=""
 if command -v swiftc >/dev/null 2>&1 || xcrun -f swiftc >/dev/null 2>&1; then
   SWIFTC="$(xcrun -f swiftc 2>/dev/null || command -v swiftc)"; TC="$(dirname "$(dirname "$SWIFTC")")"
   "$SWIFTC" -target arm64-apple-ios16.0 -sdk "$SDK" -O -parse-as-library -emit-object -module-name MacShimUI \
-    -wmo "$HERE/shim/Launcher.swift" "$HERE/shim/StoresCore.swift" "$HERE/shim/StoresUI.swift" "$HERE/shim/GameCloud.swift" \
+    -wmo "$HERE/shim/Launcher.swift" "$HERE/shim/StoresCore.swift" "$HERE/shim/StoresUI.swift" "$HERE/shim/GameCloud.swift" "$HERE/shim/SaveSlotAudit.swift" \
     "$HERE/shim/ModManager.swift" "$HERE/shim/ModManagerMore.swift" "$HERE/shim/ModManagerAudio.swift" "$HERE/shim/ModManagerUI.swift" -o "$APP/Frameworks/Launcher.o" && SWIFT_OBJ="$APP/Frameworks/Launcher.o" \
     && SWIFT_LD="-L$SDK/usr/lib/swift -L$TC/lib/swift/iphoneos -Xlinker -rpath -Xlinker /usr/lib/swift"
 fi
@@ -74,7 +75,7 @@ clang $LDFLAG -target arm64-apple-ios16.0 -isysroot "$SDK" -dynamiclib -fobjc-ar
 rm -f "$APP/Frameworks/Launcher.o"
 
 else
-  echo "==> 1/4 using prebuilt MacShim (compiled from shim/*.m, *.c; REBUILD_SHIM=1 to recompile)"
+  echo "==> 1/4 WARNING: using upstream prebuilt MacShim; experimental save fixes are NOT included"
   cp "$HERE/prebuilt/libMacShim.dylib" "$APP/Frameworks/libMacShim.dylib"
 fi
 rm -rf "$APP"/Frameworks/*.dSYM
