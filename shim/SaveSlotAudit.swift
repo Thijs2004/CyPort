@@ -45,4 +45,35 @@ struct SaveSlotAudit {
         }
         return SaveSlotAudit(bytes: size, warnings: warnings)
     }
+
+    /// Enumerate only ordinary files and directories; reject links even when they target
+    /// a valid save. Return relative file names so comparisons ignore folder location.
+    private static func fileMap(_ root: URL) -> [String: URL]? {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+        guard let top = try? root.resourceValues(forKeys: keys), top.isDirectory == true, top.isSymbolicLink != true else { return nil }
+        var failed = false
+        guard let e = fm.enumerator(at: root, includingPropertiesForKeys: Array(keys), errorHandler: { _, _ in failed = true; return false }) else { return nil }
+        var files: [String: URL] = [:]
+        for case let u as URL in e {
+            guard let v = try? u.resourceValues(forKeys: keys), v.isSymbolicLink != true else { return nil }
+            if v.isDirectory == true { continue }
+            guard v.isRegularFile == true else { return nil }
+            let rel = String(u.standardizedFileURL.path.dropFirst(root.standardizedFileURL.path.count + 1))
+            guard !rel.isEmpty, files[rel] == nil else { return nil }
+            files[rel] = u
+        }
+        return failed ? nil : files
+    }
+
+    static func regularTree(_ root: URL) -> Bool { fileMap(root) != nil }
+
+    static func sameFiles(_ a: URL, _ b: URL) -> Bool {
+        guard let x = fileMap(a), let y = fileMap(b), Set(x.keys) == Set(y.keys) else { return false }
+        let fm = FileManager.default
+        return x.allSatisfy { key, url in
+            guard let other = y[key] else { return false }
+            return fm.contentsEqual(atPath: url.path, andPath: other.path)
+        }
+    }
 }
