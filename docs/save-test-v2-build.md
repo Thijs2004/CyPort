@@ -1,0 +1,3 @@
+# Save Test v2 hosted build
+
+Build the open-source iOS shim on macOS Actions. The public repository and Actions artifacts must not contain the original game executable, user game files, or saves. Repackage a compatible existing user-owned IPA privately only after the shim compiles and its architecture, source commit, checksum and required symbols are verified. The v2 diagnostic functions also require the existing game binary imports to be checked; replacing the shim alone may not route the new functions. Keep the working standalone installation and backups intact. Device tests with short path off/on are required before claiming the issue is fixed.
