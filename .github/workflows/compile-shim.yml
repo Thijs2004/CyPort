@@ -40,7 +40,7 @@ jobs:
             shim/MacShim.m shim/PassMerge.m shim/MacShimC.c shim/PadLayout.c shim/StoreCodecs.c shim/ModManagerCore.c shim/third_party/lzma/LzmaDec.c shim-build/Launcher.o \
             -o shim-build/libMacShim.dylib
           rm shim-build/Launcher.o
-          xcrun lipo -verify_arch arm64 shim-build/libMacShim.dylib
+          xcrun lipo shim-build/libMacShim.dylib -verify_arch arm64
           xcrun vtool -show-build shim-build/libMacShim.dylib
           xcrun otool -L shim-build/libMacShim.dylib
           git rev-parse HEAD > shim-build/source-commit.txt
