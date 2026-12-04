@@ -69,18 +69,19 @@ static int ms_clean_path(const char *in, char *out, size_t cap) {
 
 /* Unpacks `src` into the existing, empty folder `dst`. maxBytes caps the total unpacked size (zip bombs / full disk).
  * Returns the number of files written, or -1 with a message in err. */
-MS_EXPORT int MSModExtract(const char *src, const char *dst, long long maxBytes, char *err, size_t errCap) {
-    atomic_store(&g_extractBytes, 0); atomic_store(&g_extractCancel, 0);
+static int ms_extract(const char *src, const char *dst, long long maxBytes, char *err, size_t errCap, int savesOnly) {
+    if (!savesOnly) { atomic_store(&g_extractBytes, 0); atomic_store(&g_extractCancel, 0); }
     struct archive *a = archive_read_new();
     if (!a) { ms_err(err, errCap, "out of memory%s", ""); return -1; }
-    archive_read_support_filter_all(a);
-    archive_read_support_format_all(a);
+    if (savesOnly) { archive_read_support_filter_none(a); archive_read_support_format_zip(a); }
+    else { archive_read_support_filter_all(a); archive_read_support_format_all(a); }
     if (archive_read_open_filename(a, src, 1 << 20) != ARCHIVE_OK) {
         ms_err(err, errCap, "Can't open the archive: %s", archive_error_string(a));
         archive_read_free(a); return -1;
     }
     static const size_t kBuf = 1 << 20;
     char *buf = malloc(kBuf), *path = malloc(4096), *rel = malloc(2048);
+    if (!buf || !path || !rel) { free(buf); free(path); free(rel); archive_read_free(a); ms_err(err, errCap, "out of memory%s", ""); return -1; }
     int files = 0, rc = 0, entries = 0;
     long long total = 0;
     struct archive_entry *e;
@@ -89,27 +90,28 @@ MS_EXPORT int MSModExtract(const char *src, const char *dst, long long maxBytes,
         if (r == ARCHIVE_EOF) break;
         if (r == ARCHIVE_RETRY) continue;
         if (r < ARCHIVE_WARN) { ms_err(err, errCap, "The archive is damaged or not supported: %s", archive_error_string(a)); rc = -1; break; }
-        if (atomic_load(&g_extractCancel)) { ms_err(err, errCap, "Cancelled%s", ""); rc = -1; break; }
-        if (++entries > 200000) { ms_err(err, errCap, "Too many files in the archive%s", ""); rc = -1; break; }
+        if (!savesOnly && atomic_load(&g_extractCancel)) { ms_err(err, errCap, "Cancelled%s", ""); rc = -1; break; }
+        if (++entries > (savesOnly ? 4096 : 200000)) { ms_err(err, errCap, "Too many files in the archive%s", ""); rc = -1; break; }
         const char *name = archive_entry_pathname_utf8(e);
         if (!name) name = archive_entry_pathname(e);
         if (!name) continue;
+        if (savesOnly && (name[0] == '/' || name[0] == '\\' || (name[0] && name[1] == ':'))) { ms_err(err, errCap, "Absolute archive path refused: %s", name); rc = -1; break; }
         int c = ms_clean_path(name, rel, 2048);
         if (c < 0) { ms_err(err, errCap, "Refused: the archive has an unsafe file path (%s)", name); rc = -1; break; }
         if (c > 0) continue;
         if (archive_entry_is_encrypted(e)) { ms_err(err, errCap, "Password-protected archives are not supported%s", ""); rc = -1; break; }
         mode_t type = archive_entry_filetype(e);
-        if (archive_entry_hardlink(e) || archive_entry_symlink(e)) continue;      /* links are never created */
-        snprintf(path, 4096, "%s/%s", dst, rel);
+        if (archive_entry_hardlink(e) || archive_entry_symlink(e)) { if (savesOnly) { ms_err(err, errCap, "Links are not allowed in save ZIPs: %s", name); rc = -1; break; } continue; }
+        if (snprintf(path, 4096, "%s/%s", dst, rel) >= 4096) { ms_err(err, errCap, "Archive path too long: %s", name); rc = -1; break; }
         if (type == AE_IFDIR) { if (ms_mkdirs(path) != 0) { ms_err(err, errCap, "Can't create a folder: %s", strerror(errno)); rc = -1; break; } continue; }
-        if (type != AE_IFREG) continue;                                           /* devices, fifos, sockets */
+        if (type != AE_IFREG) { if (savesOnly) { ms_err(err, errCap, "Unsupported save ZIP entry: %s", name); rc = -1; break; } continue; }                                           /* devices, fifos, sockets */
         char *slash = strrchr(path, '/');
         *slash = 0;
         if (ms_mkdirs(path) != 0) { ms_err(err, errCap, "Can't create a folder: %s", strerror(errno)); rc = -1; break; }
         *slash = '/';
         int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
         if (fd < 0) {
-            if (errno == EEXIST) continue;                                        /* same name twice: the first one stays */
+            if (errno == EEXIST && !savesOnly) continue;                                        /* same name twice: the first one stays */
             ms_err(err, errCap, "Can't write a file: %s", strerror(errno)); rc = -1; break;
         }
         for (;;) {
@@ -118,12 +120,12 @@ MS_EXPORT int MSModExtract(const char *src, const char *dst, long long maxBytes,
             if (n == ARCHIVE_RETRY) continue;
             if (n < 0) { ms_err(err, errCap, "The archive is damaged or not supported: %s", archive_error_string(a)); rc = -1; break; }
             total += n;
-            if (total > maxBytes) { ms_err(err, errCap, "Not enough free space to unpack this mod%s", ""); rc = -1; break; }
-            if (atomic_load(&g_extractCancel)) { ms_err(err, errCap, "Cancelled%s", ""); rc = -1; break; }
+            if (total > maxBytes) { ms_err(err, errCap, "Archive exceeds extraction size limit%s", ""); rc = -1; break; }
+            if (!savesOnly && atomic_load(&g_extractCancel)) { ms_err(err, errCap, "Cancelled%s", ""); rc = -1; break; }
             ssize_t w = 0;
-            while (w < n) { ssize_t k = write(fd, buf + w, (size_t)(n - w)); if (k < 0) { if (errno == EINTR) continue; break; } w += k; }
+            while (w < n) { ssize_t k = write(fd, buf + w, (size_t)(n - w)); if (k <= 0) { if (k < 0 && errno == EINTR) continue; break; } w += k; }
             if (w < n) { ms_err(err, errCap, "Can't write a file: %s", strerror(errno)); rc = -1; break; }
-            atomic_store(&g_extractBytes, total);
+            if (!savesOnly) atomic_store(&g_extractBytes, total);
         }
         close(fd);
         if (rc != 0) break;
@@ -132,6 +134,14 @@ MS_EXPORT int MSModExtract(const char *src, const char *dst, long long maxBytes,
     free(buf); free(path); free(rel);
     archive_read_free(a);
     return rc != 0 ? -1 : files;
+}
+
+MS_EXPORT int MSModExtract(const char *src, const char *dst, long long maxBytes, char *err, size_t errCap) {
+    return ms_extract(src, dst, maxBytes, err, errCap, 0);
+}
+/* Strict ZIP-only extraction into a private fresh folder, independent of mod cancellation. */
+MS_EXPORT int MSSaveZipExtract(const char *src, const char *dst, long long maxBytes, char *err, size_t errCap) {
+    return ms_extract(src, dst, maxBytes, err, errCap, 1);
 }
 
 /* ---------------------------------------------------------------- redscript (scc) */
