@@ -5,6 +5,7 @@
 //   D-pad / left stick  move      left / right  change a value      A  press / switch      B  back to PLAY      Menu  PLAY
 // The two questions (Restore defaults, game data doesn't match) are drawn by this screen itself, so A / B / Y answer them.
 import SwiftUI
+import UniformTypeIdentifiers
 import UIKit
 import GameController
 
@@ -76,7 +77,7 @@ final class MSPadPoller {
 private enum LFocus: Hashable {
     case mods, resolution, overlay, smoothPacing, gameThread, lowLatency, frameGen, memoryHeadroom, phoneRumble, vibration, triggers, kbm
     case lookMode, touchHaptics, silentSound, mixAudio, sensitivity, restore, cloudStore, cloudAction, signOut, importSaves
-    case play, update
+    case shortSavePath, play, update
 }
 
 private extension View {
@@ -129,10 +130,9 @@ private final class LauncherModel: ObservableObject {
         case .failure(let e): importStatus = e.localizedDescription
         case .success(let urls):
             do {
-                let n = try GameCloud.importSaves(from: urls)
-                importStatus = n == 0 ? "No saves found there. Pick a save folder (like ManualSave-3) or the folder that holds them."
-                                      : "Imported \(n) save\(n == 1 ? "" : "s"). File checks are in macshim.log; verify in Load Game."
-                if n > 0, cloudOn { sync() }
+                let result = try GameCloud.importSaves(from: urls)
+                importStatus = result.summary
+                // Save-test imports must be inspectable before any explicit cloud sync.
             } catch {
                 importStatus = "Import failed: \(error.localizedDescription)"
                 GameCloud.log("import saves failed: \(error.localizedDescription)")
@@ -193,7 +193,7 @@ private final class LauncherModel: ObservableObject {
         var r: [LFocus] = [.mods, .resolution, .overlay, .smoothPacing, .gameThread, .lowLatency, .frameGen, .memoryHeadroom, .phoneRumble,
                            .vibration, .triggers, .kbm, .lookMode, .touchHaptics, .silentSound, .mixAudio, .sensitivity, .restore, .cloudStore, .cloudAction]
         if cloudOn && !syncing { r.append(.signOut) }
-        return r + [.importSaves, .play, .update]
+        return r + [.importSaves, .shortSavePath, .play, .update]
     }
     func startPad() {
         guard !starting else { return }
@@ -301,11 +301,14 @@ private struct LauncherView: View {
     /// read by the shim (MSHeadroomOn): the game is told 6 GB of RAM and at most 5 GB for the GPU (long sessions on 12 GB phones)
     @AppStorage("CyPortMemoryHeadroom") private var memoryHeadroom = false
 
+    @AppStorage("CyPortShortSavePath") private var shortSavePath = false
+
     private func on(_ f: LFocus) -> Bool { model.padConnected && model.focus == f }
     /// the controller on the rows whose values are stored here
     private func padAct(_ f: LFocus, _ k: MSPadKey, _ rep: Bool) {
         func flip(_ b: Binding<Bool>) { if k == .a { b.wrappedValue.toggle() } else { b.wrappedValue = k == .right } }
         switch f {
+        case .shortSavePath: flip($shortSavePath)
         case .smoothPacing: flip($smoothPacing)
         case .gameThread: flip($gameThread)
         case .lowLatency: flip($lowLatency)
@@ -336,7 +339,7 @@ private struct LauncherView: View {
         smoothPacing = true; gameThread = true; lowLatency = false; appleFrameGen = false
         vibration = true; adaptiveTriggers = true; kbmWithController = false; phoneRumble = true; memoryHeadroom = UserDefaults.standard.bool(forKey: "CyPortHeadroomAuto")
         lookMode = 2; touchHaptics = true; lookSensitivity = 1.5
-        silentModeSound = true; mixAudio = false
+        silentModeSound = true; mixAudio = false; shortSavePath = false
         let d = UserDefaults.standard
         for k in d.dictionaryRepresentation().keys where k.hasPrefix("CyPortTouchLayout-") { d.removeObject(forKey: k) }
         d.set(true, forKey: "CyPortResetGameGraphics")     // the shim resets the game's graphics settings at Play
@@ -438,6 +441,7 @@ private struct LauncherView: View {
                         .foregroundStyle(cyberYellow)
                         .shadow(color: cyberRed.opacity(0.6), radius: 0, x: 3, y: 2)
                         .lineLimit(1).minimumScaleFactor(0.6)   // narrow screens (iPhone Duo folded): smaller, never wrapped
+                    Text("1.6.1 SAVE TEST V2").font(.caption.weight(.heavy)).foregroundStyle(cyberYellow)
                     Text("RUNS YOUR OWN COPY OF THE GAME")
                         .font(.system(size: 13, weight: .heavy, design: .monospaced))
                         .tracking(3)
@@ -617,7 +621,7 @@ private struct LauncherView: View {
                             .frame(width: 300).id(LFocus.signOut)
                         }
                         HStack(alignment: .top) {
-                            Text(model.importStatus ?? "Have saves from a Mac or PC? Copy the save folders to Files, then import them.")
+                            Text(model.importStatus ?? "Import a save folder or ZIP. Existing saves are kept; conflicting copies are stored separately.")
                                 .font(.caption2).foregroundStyle(.white.opacity(0.45))
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer()
@@ -626,6 +630,7 @@ private struct LauncherView: View {
                                 .padFocus(on(.importSaves), radius: 6, dx: 1, dy: 4)
                         }
                         .frame(width: 300).id(LFocus.importSaves)
+                        switchRow(.shortSavePath, "Short save path (test)", icon: "folder", isOn: $shortSavePath, note: "Off by default. Try a shorter engine-visible Application Support alias without moving your saves. Restart to compare.")
                     }
 
     }
@@ -756,7 +761,7 @@ private struct LauncherView: View {
             let r = model.gameRoot ?? URL(fileURLWithPath: NSTemporaryDirectory())
             StoreView(model: StoreModel(downloadRoot: r, internalRoot: r, bookmarkKey: "", updateRoot: r))
         }
-        .fileImporter(isPresented: $model.importing, allowedContentTypes: [.folder], allowsMultipleSelection: true) { model.importSaves($0) }
+        .fileImporter(isPresented: $model.importing, allowedContentTypes: [.folder, .zip], allowsMultipleSelection: true) { model.importSaves($0) }
         .sheet(isPresented: $model.signingIn) {
             LoginSheet(store: model.source.store) { model.signedInNow() }
         }
