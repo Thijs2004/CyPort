@@ -99,19 +99,58 @@ enum GameCloud {
         localFiles().map { "\($0.rel)|\($0.modified.timeIntervalSince1970)" }.sorted().joined(separator: "\n")
     }
 
+    /// Run before PLAY and after imports; report file-level checks even with cloud sign-in off.
+    static func auditLocalSaves() {
+        let fm = FileManager.default
+        let root = saves
+        guard let children = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey]) else {
+            log("save audit: local directory missing or unreadable (path length \(root.path.utf8.count))")
+            return
+        }
+        let slots = children.filter { isSlot($0.lastPathComponent) && (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+        log("save audit: \(slots.count) slot(s), root path length \(root.path.utf8.count)")
+        for slot in slots.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            log("save audit: \(slot.lastPathComponent): \(SaveSlotAudit.inspect(slot).summary)")
+        }
+    }
+
     private static var backupDir: URL?
     /// moves a phone slot out of the way (into this session's saves-backup-<date>) before it's replaced
-    static func backUp(slot: String) throws {
+    @discardableResult static func backUp(slot: String) throws -> URL? {
         let fm = FileManager.default, src = saves.appendingPathComponent(slot)
-        guard fm.fileExists(atPath: src.path) else { return }
-        if backupDir == nil {
+        guard fm.fileExists(atPath: src.path) else { return nil }
+        // Repeated imports of the same slot must never erase its earlier backup.
+        if backupDir == nil || fm.fileExists(atPath: backupDir!.appendingPathComponent(slot).path) {
             let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd-HHmmss"
-            backupDir = saves.deletingLastPathComponent().appendingPathComponent("saves-backup-\(f.string(from: Date()))", isDirectory: true)
+            backupDir = saves.deletingLastPathComponent().appendingPathComponent("saves-backup-\(f.string(from: Date()))-\(UUID().uuidString)", isDirectory: true)
         }
         let dst = backupDir!.appendingPathComponent(slot)
         try fm.createDirectory(at: backupDir!, withIntermediateDirectories: true)
-        if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
         try fm.moveItem(at: src, to: dst)
+        return dst
+    }
+
+    /// Stage the complete copy on the local volume before touching the live slot.
+    /// Preserve the old slot on copy failure; attempt rollback on install failure.
+    private static func installImportedSlot(_ src: URL) throws {
+        let fm = FileManager.default, name = src.lastPathComponent
+        let dst = saves.appendingPathComponent(name, isDirectory: true)
+        let staging = saves.deletingLastPathComponent().appendingPathComponent(".cyport-import-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: staging) }
+        try fm.copyItem(at: src, to: staging)
+        let audit = SaveSlotAudit.inspect(staging)
+        guard audit.readable else { throw StoreError("\(name): \(audit.summary)") }
+        log("save import audit: \(name): \(audit.summary)")
+        let backup = try backUp(slot: name)
+        do {
+            try fm.moveItem(at: staging, to: dst)
+        } catch {
+            if let old = backup, !fm.fileExists(atPath: dst.path) {
+                do { try fm.moveItem(at: old, to: dst) }
+                catch { log("save import rollback failed; original preserved in \(old.deletingLastPathComponent().lastPathComponent)/\(name)") }
+            }
+            throw error
+        }
     }
 
     /// "Import saves…" on the start screen: folders picked in Files - a save slot ("ManualSave-3") or any folder that has
@@ -120,6 +159,8 @@ enum GameCloud {
     /// get the current time, so a cloud sync sees them as the newest and doesn't put the cloud's copy back over them.
     /// Returns the number of slots imported.
     static func importSaves(from picked: [URL]) throws -> Int {
+        guard claim() else { throw StoreError("Save sync is busy; try the import again after it finishes.") }
+        defer { release() }
         let fm = FileManager.default
         func slots(in dir: URL, depth: Int) -> [URL] {
             if isSlot(dir.lastPathComponent) { return [dir] }
@@ -134,15 +175,15 @@ enum GameCloud {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             let found = slots(in: url, depth: 3)
             for src in found where fm.fileExists(atPath: src.appendingPathComponent("sav.dat").path) {
-                let slot = src.lastPathComponent, dst = saves.appendingPathComponent(slot)
-                try backUp(slot: slot)
-                try fm.copyItem(at: src, to: dst)
+                let slot = src.lastPathComponent
+                try installImportedSlot(src)
                 let now = Date()
                 for f in localFiles().filter({ $0.rel.hasPrefix(slot + "/") }) { try? fm.setAttributes([.modificationDate: now], ofItemAtPath: f.url.path) }
                 n += 1
             }
             log("import saves from \(url.lastPathComponent): \(found.count) slot folder(s) found, \(n) imported so far")
         }
+        auditLocalSaves()
         return n
     }
 

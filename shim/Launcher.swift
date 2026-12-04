@@ -131,7 +131,7 @@ private final class LauncherModel: ObservableObject {
             do {
                 let n = try GameCloud.importSaves(from: urls)
                 importStatus = n == 0 ? "No saves found there. Pick a save folder (like ManualSave-3) or the folder that holds them."
-                                      : "Imported \(n) save\(n == 1 ? "" : "s"). Load them from Load Game in the game."
+                                      : "Imported \(n) save\(n == 1 ? "" : "s"). File checks are in macshim.log; verify in Load Game."
                 if n > 0, cloudOn { sync() }
             } catch {
                 importStatus = "Import failed: \(error.localizedDescription)"
@@ -172,6 +172,7 @@ private final class LauncherModel: ObservableObject {
     func start(haptic: Bool) {
         starting = true
         stopPad()                                              // from here on the controller is the game's
+        GameCloud.auditLocalSaves()
         GameCloud.startWatching()
         ModStore.notePlay(gameRoot: MSSwiftLauncher.gameRoot)  // for the Mods screen's "since the last Play"
         if haptic { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
