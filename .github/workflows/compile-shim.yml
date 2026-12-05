@@ -1,7 +1,7 @@
 name: Compile iOS save-test shim
 on:
   push:
-    branches: [codex/hosted-shim-build]
+    branches: [codex/hosted-shim-build, codex/hosted-save-test-v2]
   workflow_dispatch:
 
 permissions:
@@ -47,7 +47,7 @@ jobs:
           (cd shim-build && shasum -a 256 libMacShim.dylib > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
-          name: cyport-save-test-ios-shim
+          name: cyport-save-test-v2-ios-shim
           path: shim-build/
           if-no-files-found: error
           retention-days: 7
