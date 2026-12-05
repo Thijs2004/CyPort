@@ -32,11 +32,13 @@
 #include <execinfo.h>
 #include <signal.h>
 #include <fcntl.h>
+#include <pwd.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include "PadLayout.h"
+#import "SavePathPolicy.h"
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
@@ -52,6 +54,8 @@ NSString *const NSEventTrackingRunLoopMode         = @"UITrackingRunLoopMode";
 NSString *const NSImageHintInterpolation           = @"NSImageHintInterpolation";
 id NSApp = nil;
 static void MSStartReadProgress(void);
+static void MSPrepareShortSaveHome(void);
+static BOOL MSIsLiveContainer(void);
 static _Atomic long long g_noCopyN, g_noCopyBytes, g_bufTexN, g_bufTexBad;
 static double MSCfgD(NSString *k, double def);
 void MSPassMergeFlush(id cb); BOOL MSPassMergeInstall(id<MTLDevice> dev, BOOL wanted); NSString *MSPassMergeStats(void);   /* PassMerge.m */
@@ -2540,6 +2544,7 @@ static void *MSGameThreadMain(void *ready) {
        anything else while one of its blocks is running - GameController, NSOperationQueue.mainQueue observers and
        every dispatch to the main queue would be stuck for the whole game. */
     void (^start)(void) = ^{
+        MSPrepareShortSaveHome();
         MSAudioSessionSetup("play");
         MSLogf(@"Apple frame generation: %@", MSMacOS26On() ? @"on (the game sees macOS 26)" : @"off (the game sees macOS 15.5)");
         /* game on its own thread: start screen "Smooth controls" (CyPortGameThread, default on), plist GameThread */
@@ -2655,6 +2660,11 @@ int ms_NSGetExecutablePath(char *buf, uint32_t *size) {
 /* How this copy was installed, so a tester's log says it at once: which memory entitlements the app really got
    (what the signer granted, not what the IPA asked for), the signing account (free = profile valid 7 days),
    SideStore / AltStore (bundle id with a team suffix) and LiveContainer (the game inside another app's process). */
+static BOOL MSIsLiveContainer(void) {
+    NSString *path = NSBundle.mainBundle.bundlePath;
+    return (path && [path rangeOfString:@"LiveContainer" options:NSCaseInsensitiveSearch].location != NSNotFound)
+        || NSClassFromString(@"LCSharedUtils") != nil;
+}
 static void MSLogInstallInfo(void) {
     typedef CFTypeRef (*TaskCreate)(CFAllocatorRef); typedef CFTypeRef (*TaskEnt)(CFTypeRef, CFStringRef, CFErrorRef *);
     TaskCreate tc = (TaskCreate)dlsym(RTLD_DEFAULT, "SecTaskCreateFromSelf"); TaskEnt te = (TaskEnt)dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
@@ -2675,8 +2685,8 @@ static void MSLogInstallInfo(void) {
         NSDate *c = pl[@"CreationDate"], *e = pl[@"ExpirationDate"]; double days = c && e ? [e timeIntervalSinceDate:c] / 86400 : 0;
         acct = [NSString stringWithFormat:@"%@ account (profile valid %.0f days, expires %@)", days > 0 && days <= 8 ? @"FREE" : @"paid", days, e ?: @"?"];
     }
-    NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"?", *path = NSBundle.mainBundle.bundlePath;
-    BOOL lc = [path rangeOfString:@"LiveContainer" options:NSCaseInsensitiveSearch].location != NSNotFound || NSClassFromString(@"LCSharedUtils") != nil;
+    NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"?";
+    BOOL lc = MSIsLiveContainer();
     extern size_t os_proc_available_memory(void);
     MSLogf(@"install: increased memory limit %@, extended virtual addressing %@, %@, bundle %@%@%@, %.0f MB available to the app now",
            ent(@"com.apple.developer.kernel.increased-memory-limit"), ent(@"com.apple.developer.kernel.extended-virtual-addressing"), acct, bid,
@@ -3261,12 +3271,45 @@ static void MSProbeVA(void) {
 #include <dirent.h>
 static DIR *(*k_opendir)(const char *); static char *(*k_realpath)(const char *, char *); static int (*k_stat)(const char *, struct stat *);
 static int (*k_open)(const char *, int, ...); static FILE *(*k_fopen)(const char *, const char *); static int (*k_access)(const char *, int);
+static struct dirent *(*k_readdir)(DIR *); static int (*k_closedir)(DIR *);
+static int (*k_lstat)(const char *, struct stat *), (*k_fstat)(int, struct stat *);
+static int (*k_mkdir)(const char *, mode_t), (*k_rmdir)(const char *), (*k_unlink)(const char *), (*k_rename)(const char *, const char *);
+static ssize_t (*k_readlink)(const char *, char *, size_t);
+static char *(*k_getenv)(const char *); static int (*k_getpwuid_r)(uid_t, struct passwd *, char *, size_t, struct passwd **);
 __attribute__((constructor(102))) static void MSResolveFS(void) {
     k_opendir = (DIR *(*)(const char *))dlsym(RTLD_NEXT, "opendir"); k_realpath = (char *(*)(const char *, char *))dlsym(RTLD_NEXT, "realpath$DARWIN_EXTSN");
     k_stat = (int (*)(const char *, struct stat *))dlsym(RTLD_NEXT, "stat"); k_open = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open");
     k_fopen = (FILE *(*)(const char *, const char *))dlsym(RTLD_NEXT, "fopen"); k_access = (int (*)(const char *, int))dlsym(RTLD_NEXT, "access");
+    k_readdir = dlsym(RTLD_NEXT, "readdir"); k_closedir = dlsym(RTLD_NEXT, "closedir");
+    k_lstat = dlsym(RTLD_NEXT, "lstat"); k_fstat = dlsym(RTLD_NEXT, "fstat");
+    k_mkdir = dlsym(RTLD_NEXT, "mkdir"); k_rmdir = dlsym(RTLD_NEXT, "rmdir");
+    k_unlink = dlsym(RTLD_NEXT, "unlink"); k_rename = dlsym(RTLD_NEXT, "rename");
+    k_readlink = dlsym(RTLD_NEXT, "readlink");
+    k_getenv = dlsym(RTLD_NEXT, "getenv"); k_getpwuid_r = dlsym(RTLD_NEXT, "getpwuid_r");
 }
 static NSMutableDictionary *g_caseCache; static os_unfair_lock g_caseLock = OS_UNFAIR_LOCK_INIT;
+/* Save files can be created, replaced or removed while the engine is running. Never
+   reuse a cached case-insensitive lookup (including a cached miss) inside saves. */
+static const char *MSSavePathSuffix(const char *path) {
+    if (!path) return NULL;
+    const char *base = "/CD Projekt Red/Cyberpunk 2077/saves";
+    const char *p = strcasestr(path, base);
+    if (p) {
+        const char *end = p + strlen(base);
+        if (!*end || *end == '/') return end;
+    }
+    if (!strncasecmp(path, "saves", 5) && (!path[5] || path[5] == '/')) return path + 5;
+    return NULL;
+}
+static _Atomic unsigned g_saveFSLogCount;
+static _Atomic BOOL g_verboseSaveDiagnostics;
+static void MSNoteSaveResult(const char *fn, const char *path, BOOL failed, int err) {
+    BOOL verbose = atomic_load(&g_verboseSaveDiagnostics);
+    if (!verbose && (!failed || err == ENOENT)) return;
+    const char *suffix = MSSavePathSuffix(path);
+    if (suffix && g_saveFSLogCount++ < (verbose ? 2000 : 40))
+        MSLogf(@"save fs: %s saves%s [%zu chars] %s errno=%d", fn, suffix, strlen(path), failed ? "failed" : "ok", failed ? err : 0);
+}
 /* returns a malloc'd path that exists with different case, or NULL */
 static char *MSCaseFix(const char *path) {
     if (!path || !*path) return NULL;
@@ -3274,11 +3317,14 @@ static char *MSCaseFix(const char *path) {
         NSString *in = [NSString stringWithUTF8String:path]; if (!in) return NULL;
         if (![in isAbsolutePath]) in = [[NSFileManager.defaultManager currentDirectoryPath] stringByAppendingPathComponent:in];
         NSString *key = in.lowercaseString;
-        os_unfair_lock_lock(&g_caseLock);
-        if (!g_caseCache) g_caseCache = [NSMutableDictionary dictionary];
-        id hit = g_caseCache[key];
-        os_unfair_lock_unlock(&g_caseLock);
-        if (hit) return hit == NSNull.null ? NULL : strdup([hit fileSystemRepresentation]);
+        BOOL cacheable = MSSavePathSuffix(in.fileSystemRepresentation) == NULL;
+        if (cacheable) {
+            os_unfair_lock_lock(&g_caseLock);
+            if (!g_caseCache) g_caseCache = [NSMutableDictionary dictionary];
+            id hit = g_caseCache[key];
+            os_unfair_lock_unlock(&g_caseLock);
+            if (hit) return hit == NSNull.null ? NULL : strdup([hit fileSystemRepresentation]);
+        }
         NSArray *parts = in.pathComponents; NSString *cur = @"/"; BOOL changed = NO;
         for (NSUInteger i = 1; i < parts.count; i++) {
             NSString *want = parts[i], *next = [cur stringByAppendingPathComponent:want]; struct stat st;
@@ -3292,7 +3338,7 @@ static char *MSCaseFix(const char *path) {
             cur = next;
         }
         NSString *res = (cur && changed) ? cur : nil;
-        os_unfair_lock_lock(&g_caseLock); g_caseCache[key] = res ?: (id)NSNull.null; os_unfair_lock_unlock(&g_caseLock);
+        if (cacheable) { os_unfair_lock_lock(&g_caseLock); g_caseCache[key] = res ?: (id)NSNull.null; os_unfair_lock_unlock(&g_caseLock); }
         if (res) { static int n; if (n++ < 20) MSLogf(@"case fix: %s -> %@", path, res); }
         return res ? strdup(res.fileSystemRepresentation) : NULL;
     }
@@ -3316,7 +3362,10 @@ static void MSNotePath(const char *fn, const char *path) {
 #define MS_CASE_RETRY(CALL_ORIG, FAILED, CALL_FIXED) \
     MSNotePath(__func__, path); \
     __typeof__(CALL_ORIG) r = CALL_ORIG; \
-    if ((FAILED) && errno == ENOENT) { char *f = MSCaseFix(path); if (f) { r = CALL_FIXED; free(f); } else errno = ENOENT; } \
+    int resultErrno = errno; \
+    if ((FAILED) && resultErrno == ENOENT) { char *f = MSCaseFix(path); if (f) { r = CALL_FIXED; resultErrno = errno; free(f); } } \
+    MSNoteSaveResult(__func__, path, (FAILED), resultErrno); \
+    errno = resultErrno; \
     return r;
 DIR *ms_opendir(const char *path) __asm("_opendir");
 DIR *ms_opendir(const char *path) { MS_CASE_RETRY(k_opendir(path), !r, k_opendir(f)) }
@@ -3333,6 +3382,136 @@ int ms_access(const char *path, int m) __asm("_access");
 int ms_access(const char *path, int m) { MS_CASE_RETRY(k_access(path, m), r != 0, k_access(f, m)) }
 FILE *ms_fopen(const char *path, const char *mode) __asm("_fopen");
 FILE *ms_fopen(const char *path, const char *mode) { MS_CASE_RETRY(k_fopen(path, mode), !r, k_fopen(f, mode)) }
+
+/* Save Test v2: trace the actual directory entries passed back to REDengine.
+ * F_GETPATH also identifies directories opened by a non-shim call. No entries
+ * are filtered, fabricated or renamed. Preserve errno across diagnostic work. */
+static BOOL MSFDPath(int fd, char out[PATH_MAX]) {
+    int saved = errno;
+    BOOL ok = fd >= 0 && fcntl(fd, F_GETPATH, out) == 0;
+    errno = saved; return ok;
+}
+static _Atomic unsigned g_saveDirLogCount;
+static void MSLogDirEntry(DIR *dir, struct dirent *entry, int err) {
+    char path[PATH_MAX];
+    if (!atomic_load(&g_verboseSaveDiagnostics) || !dir || !MSFDPath(dirfd(dir), path)) return;
+    const char *suffix = MSSavePathSuffix(path);
+    if (!suffix || g_saveDirLogCount++ >= 2000) return;
+    if (entry) MSLogf(@"save dir: saves%s -> %s type=%u namelen=%u inode=%llu", suffix, entry->d_name,
+                     (unsigned)entry->d_type, (unsigned)entry->d_namlen, (unsigned long long)entry->d_ino);
+    else MSLogf(@"save dir: saves%s -> %s errno=%d", suffix, err ? "error" : "EOF", err);
+}
+struct dirent *ms_readdir(DIR *dir) __asm("_readdir");
+struct dirent *ms_readdir(DIR *dir) {
+    int before = errno; errno = 0;
+    struct dirent *entry = k_readdir(dir); int after = errno;
+    MSLogDirEntry(dir, entry, after);
+    errno = after ? after : before;
+    return entry;
+}
+int ms_closedir(DIR *dir) __asm("_closedir");
+int ms_closedir(DIR *dir) {
+    char path[PATH_MAX]; BOOL known = atomic_load(&g_verboseSaveDiagnostics) && dir && MSFDPath(dirfd(dir), path);
+    int r = k_closedir(dir), e = errno;
+    if (known) MSNoteSaveResult("closedir", path, r != 0, e);
+    errno = e; return r;
+}
+int ms_lstat(const char *path, struct stat *st) __asm("_lstat");
+int ms_lstat(const char *path, struct stat *st) { MS_CASE_RETRY(k_lstat(path, st), r != 0, k_lstat(f, st)) }
+int ms_fstat(int fd, struct stat *st) __asm("_fstat");
+int ms_fstat(int fd, struct stat *st) {
+    int r = k_fstat(fd, st), e = errno; char path[PATH_MAX];
+    if ((atomic_load(&g_verboseSaveDiagnostics) || (r != 0 && e != ENOENT)) && MSFDPath(fd, path)) MSNoteSaveResult("fstat", path, r != 0, e);
+    errno = e; return r;
+}
+int ms_mkdir(const char *path, mode_t mode) __asm("_mkdir");
+int ms_mkdir(const char *path, mode_t mode) { int r = k_mkdir(path, mode), e = errno; MSNoteSaveResult("mkdir", path, r != 0, e); errno = e; return r; }
+int ms_rmdir(const char *path) __asm("_rmdir");
+int ms_rmdir(const char *path) { int r = k_rmdir(path), e = errno; MSNoteSaveResult("rmdir", path, r != 0, e); errno = e; return r; }
+int ms_unlink(const char *path) __asm("_unlink");
+int ms_unlink(const char *path) { int r = k_unlink(path), e = errno; MSNoteSaveResult("unlink", path, r != 0, e); errno = e; return r; }
+int ms_rename(const char *from, const char *to) __asm("_rename");
+int ms_rename(const char *from, const char *to) {
+    int r = k_rename(from, to), e = errno;
+    MSNoteSaveResult("rename source", from, r != 0, e); MSNoteSaveResult("rename destination", to, r != 0, e);
+    errno = e; return r;
+}
+ssize_t ms_readlink(const char *path, char *buf, size_t cap) __asm("_readlink");
+ssize_t ms_readlink(const char *path, char *buf, size_t cap) {
+    ssize_t r = k_readlink(path, buf, cap); int e = errno;
+    MSNoteSaveResult("readlink", path, r < 0, e); errno = e; return r;
+}
+
+/* Device-verified V2 path workaround, automatic in recognised LiveContainer layouts in V3.
+ * Use a unique symlink INSIDE LiveContainer's own
+ * Documents/Data directory, targeting this guest's existing home. Never move,
+ * copy or delete saves, overwrite an existing path, or modify global HOME.
+ * Only the retargeted game gets a shorter home from getenv/getpwuid_r. */
+static char *g_shortSaveHome, *g_normalSaveHome;
+static BOOL MSHomeMatch(const char *a, const char *b) {
+    if (!a || !b) return NO;
+    if (!strncmp(a, "/private/var/", 13)) a += 8;
+    if (!strncmp(b, "/private/var/", 13)) b += 8;
+    return strcmp(a,b) == 0;
+}
+static MSSavePathState MSCheckShortSaveHome(BOOL enabled, NSString *__autoreleasing *home, NSString *__autoreleasing *alias) {
+    NSString *support = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+    return MSSavePathEvaluate(support, MSIsLiveContainer(), enabled, k_lstat, k_stat, symlink, home, alias);
+}
+
+/* SwiftUI preflight: verify or create the same harmless alias used at PLAY.
+ * This does not set the game-visible home or change global HOME. */
+__attribute__((visibility("default"))) int MSSavePathPreview(int enabled) {
+    return (int)MSCheckShortSaveHome(enabled != 0, NULL, NULL);
+}
+
+static void MSPrepareShortSaveHome(void) {
+    atomic_store(&g_verboseSaveDiagnostics, [MSConfig()[@"SaveDiagnostics"] boolValue]);
+    BOOL enabled = MSSavePathEnabled(NSUserDefaults.standardUserDefaults);
+    NSString *home = nil, *alias = nil;
+    MSSavePathState state = MSCheckShortSaveHome(enabled, &home, &alias);
+    switch (state) {
+        case MSSavePathStandard: MSLogf(@"save compatibility: standard path (standalone)"); return;
+        case MSSavePathDisabled: MSLogf(@"save compatibility: disabled by user"); return;
+        case MSSavePathUnavailable: MSLogf(@"save compatibility: unavailable - unsupported layout or alias verification failed; standard path retained"); return;
+        case MSSavePathReady: break;
+    }
+    // Prepare on the launcher thread before the game starts, and keep the strings
+    // alive for the entire process. Preserve the exact V2 getenv/getpwuid_r rules.
+    char *normal = strdup(home.fileSystemRepresentation), *shorter = strdup(alias.fileSystemRepresentation);
+    if (!normal || !shorter) {
+        free(normal); free(shorter);
+        MSLogf(@"save compatibility: unable to allocate home strings; standard path retained"); return;
+    }
+    g_normalSaveHome = normal; g_shortSaveHome = shorter;
+    MSLogf(@"save compatibility: ACTIVE (LiveContainer), verified home alias %zu -> %zu chars; saves stay in place",
+           strlen(normal), strlen(shorter));
+}
+char *ms_getenv(const char *name) __asm("_getenv");
+char *ms_getenv(const char *name) {
+    if (!k_getenv) k_getenv = dlsym(RTLD_NEXT, "getenv");
+    char *r = k_getenv ? k_getenv(name) : NULL; int e = errno;
+    if (name && !strcmp(name, "HOME")) {
+        BOOL use = g_shortSaveHome && MSHomeMatch(r, g_normalSaveHome);
+        static _Atomic unsigned n; if ((use || atomic_load(&g_verboseSaveDiagnostics)) && n++ < (atomic_load(&g_verboseSaveDiagnostics) ? 16 : 1)) MSLogf(@"save home: getenv HOME len=%zu alias=%s", r ? strlen(r) : 0, use ? "yes" : "no");
+        if (use) r = g_shortSaveHome;
+    }
+    errno = e; return r;
+}
+int ms_getpwuid_r(uid_t uid, struct passwd *pw, char *buf, size_t cap, struct passwd **out) __asm("_getpwuid_r");
+int ms_getpwuid_r(uid_t uid, struct passwd *pw, char *buf, size_t cap, struct passwd **out) {
+    if (!k_getpwuid_r) k_getpwuid_r = dlsym(RTLD_NEXT, "getpwuid_r");
+    if (!k_getpwuid_r) return ENOSYS;
+    int r = k_getpwuid_r(uid, pw, buf, cap, out), e = errno;
+    if (r == 0 && out && *out && (*out)->pw_dir) {
+        char *dir = (*out)->pw_dir;
+        BOOL use = g_shortSaveHome && MSHomeMatch(dir, g_normalSaveHome) && strlen(g_shortSaveHome) <= strlen(dir);
+        static _Atomic unsigned n; if ((use || atomic_load(&g_verboseSaveDiagnostics)) && n++ < (atomic_load(&g_verboseSaveDiagnostics) ? 16 : 1)) MSLogf(@"save home: getpwuid_r len=%zu alias=%s", strlen(dir), use ? "yes" : "no");
+        if (use) memcpy(dir, g_shortSaveHome, strlen(g_shortSaveHome) + 1);
+    }
+    errno = e; return r;
+}
+
 /* ---------------------------------------------------------------- external SSD: survive it dropping off the bus
  * Under load an SSD on the phone's USB-C port can disconnect for a moment (seen: every read on every open file fails
  * with EIO, F_GETPATH fails, and on the next launch the bookmark doesn't resolve until it remounts). The engine treats
@@ -6237,6 +6416,7 @@ static void MSOpenLog(void) {
     }
     MSLogf(@"---- launch: %@ iOS %@ (%@), %.0f MB RAM", UIDevice.currentDevice.model, UIDevice.currentDevice.systemVersion, @"MacShim", (g_realMemBytes ?: NSProcessInfo.processInfo.physicalMemory) / 1048576.0);
     MSLogInstallInfo();
+    MSLogf(@"build: CyPort 1.6.1 V3 - LiveContainer Fix Edition");
 }
 
 

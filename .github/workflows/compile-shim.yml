@@ -1,0 +1,57 @@
+name: Compile iOS save-test shim
+on:
+  push:
+    branches: [codex/hosted-shim-build, codex/hosted-save-test-v2, codex/livecontainer-fix-v3]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shim:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile save audit tests and run
+        run: |
+          swiftc shim/SaveSlotAudit.swift tools/tests/SaveSlotAuditTests.swift -o "$RUNNER_TEMP/save-audit"
+          "$RUNNER_TEMP/save-audit"
+      - name: Test V3 LiveContainer save-path policy
+        run: |
+          clang -fobjc-arc -framework Foundation -I shim tools/tests/SavePathPolicyTests.m -o "$RUNNER_TEMP/save-path-policy"
+          "$RUNNER_TEMP/save-path-policy"
+      - name: Build arm64 iOS shim
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          SWIFTC="$(xcrun -f swiftc)"
+          TC="$(dirname "$(dirname "$SWIFTC")")"
+          mkdir -p shim-build
+          "$SWIFTC" -target arm64-apple-ios16.0 -sdk "$SDK" -O -parse-as-library -emit-object -module-name MacShimUI \
+            -wmo shim/Launcher.swift shim/StoresCore.swift shim/StoresUI.swift shim/GameCloud.swift shim/SaveSlotAudit.swift \
+            shim/ModManager.swift shim/ModManagerMore.swift shim/ModManagerAudio.swift shim/ModManagerUI.swift -o shim-build/Launcher.o
+          LA="$PWD/shim/third_party/libarchive"
+          xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$SDK" -dynamiclib -fobjc-arc -O2 \
+            -L"$SDK/usr/lib/swift" -L"$TC/lib/swift/iphoneos" -Xlinker -rpath -Xlinker /usr/lib/swift \
+            -install_name @rpath/libMacShim.dylib -compatibility_version 9999.0.0 -current_version 9999.0.0 \
+            -framework Foundation -framework UIKit -framework GameController -framework QuartzCore \
+            -framework Security -framework CoreGraphics -framework CoreFoundation -framework Metal -framework UniformTypeIdentifiers -framework WebKit -lz \
+            -lbz2 -liconv -Wl,-load_hidden,"$LA/ios/libarchive.a" -Wl,-load_hidden,"$LA/ios/liblzma.a" \
+            -Wl,-reexport_framework,Foundation -Wl,-reexport_framework,CoreGraphics -Wl,-reexport_framework,Security -Wl,-reexport_framework,Metal \
+            shim/MacShim.m shim/PassMerge.m shim/MacShimC.c shim/PadLayout.c shim/StoreCodecs.c shim/ModManagerCore.c shim/third_party/lzma/LzmaDec.c shim-build/Launcher.o \
+            -o shim-build/libMacShim.dylib
+          rm shim-build/Launcher.o
+          xcrun lipo shim-build/libMacShim.dylib -verify_arch arm64
+          xcrun vtool -show-build shim-build/libMacShim.dylib
+          xcrun otool -L shim-build/libMacShim.dylib
+          git rev-parse HEAD > shim-build/source-commit.txt
+          (cd shim-build && shasum -a 256 libMacShim.dylib > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cyport-save-fix-v3-ios-shim
+          path: shim-build/
+          if-no-files-found: error
+          retention-days: 7
