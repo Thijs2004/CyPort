@@ -38,6 +38,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include "PadLayout.h"
+#import "SavePathPolicy.h"
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
@@ -54,6 +55,7 @@ NSString *const NSImageHintInterpolation           = @"NSImageHintInterpolation"
 id NSApp = nil;
 static void MSStartReadProgress(void);
 static void MSPrepareShortSaveHome(void);
+static BOOL MSIsLiveContainer(void);
 static _Atomic long long g_noCopyN, g_noCopyBytes, g_bufTexN, g_bufTexBad;
 static double MSCfgD(NSString *k, double def);
 void MSPassMergeFlush(id cb); BOOL MSPassMergeInstall(id<MTLDevice> dev, BOOL wanted); NSString *MSPassMergeStats(void);   /* PassMerge.m */
@@ -2658,6 +2660,11 @@ int ms_NSGetExecutablePath(char *buf, uint32_t *size) {
 /* How this copy was installed, so a tester's log says it at once: which memory entitlements the app really got
    (what the signer granted, not what the IPA asked for), the signing account (free = profile valid 7 days),
    SideStore / AltStore (bundle id with a team suffix) and LiveContainer (the game inside another app's process). */
+static BOOL MSIsLiveContainer(void) {
+    NSString *path = NSBundle.mainBundle.bundlePath;
+    return (path && [path rangeOfString:@"LiveContainer" options:NSCaseInsensitiveSearch].location != NSNotFound)
+        || NSClassFromString(@"LCSharedUtils") != nil;
+}
 static void MSLogInstallInfo(void) {
     typedef CFTypeRef (*TaskCreate)(CFAllocatorRef); typedef CFTypeRef (*TaskEnt)(CFTypeRef, CFStringRef, CFErrorRef *);
     TaskCreate tc = (TaskCreate)dlsym(RTLD_DEFAULT, "SecTaskCreateFromSelf"); TaskEnt te = (TaskEnt)dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
@@ -2678,8 +2685,8 @@ static void MSLogInstallInfo(void) {
         NSDate *c = pl[@"CreationDate"], *e = pl[@"ExpirationDate"]; double days = c && e ? [e timeIntervalSinceDate:c] / 86400 : 0;
         acct = [NSString stringWithFormat:@"%@ account (profile valid %.0f days, expires %@)", days > 0 && days <= 8 ? @"FREE" : @"paid", days, e ?: @"?"];
     }
-    NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"?", *path = NSBundle.mainBundle.bundlePath;
-    BOOL lc = [path rangeOfString:@"LiveContainer" options:NSCaseInsensitiveSearch].location != NSNotFound || NSClassFromString(@"LCSharedUtils") != nil;
+    NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"?";
+    BOOL lc = MSIsLiveContainer();
     extern size_t os_proc_available_memory(void);
     MSLogf(@"install: increased memory limit %@, extended virtual addressing %@, %@, bundle %@%@%@, %.0f MB available to the app now",
            ent(@"com.apple.developer.kernel.increased-memory-limit"), ent(@"com.apple.developer.kernel.extended-virtual-addressing"), acct, bid,
@@ -3295,9 +3302,12 @@ static const char *MSSavePathSuffix(const char *path) {
     return NULL;
 }
 static _Atomic unsigned g_saveFSLogCount;
+static _Atomic BOOL g_verboseSaveDiagnostics;
 static void MSNoteSaveResult(const char *fn, const char *path, BOOL failed, int err) {
+    BOOL verbose = atomic_load(&g_verboseSaveDiagnostics);
+    if (!verbose && (!failed || err == ENOENT)) return;
     const char *suffix = MSSavePathSuffix(path);
-    if (suffix && g_saveFSLogCount++ < 2000)
+    if (suffix && g_saveFSLogCount++ < (verbose ? 2000 : 40))
         MSLogf(@"save fs: %s saves%s [%zu chars] %s errno=%d", fn, suffix, strlen(path), failed ? "failed" : "ok", failed ? err : 0);
 }
 /* returns a malloc'd path that exists with different case, or NULL */
@@ -3384,7 +3394,7 @@ static BOOL MSFDPath(int fd, char out[PATH_MAX]) {
 static _Atomic unsigned g_saveDirLogCount;
 static void MSLogDirEntry(DIR *dir, struct dirent *entry, int err) {
     char path[PATH_MAX];
-    if (!dir || !MSFDPath(dirfd(dir), path)) return;
+    if (!atomic_load(&g_verboseSaveDiagnostics) || !dir || !MSFDPath(dirfd(dir), path)) return;
     const char *suffix = MSSavePathSuffix(path);
     if (!suffix || g_saveDirLogCount++ >= 2000) return;
     if (entry) MSLogf(@"save dir: saves%s -> %s type=%u namelen=%u inode=%llu", suffix, entry->d_name,
@@ -3401,7 +3411,7 @@ struct dirent *ms_readdir(DIR *dir) {
 }
 int ms_closedir(DIR *dir) __asm("_closedir");
 int ms_closedir(DIR *dir) {
-    char path[PATH_MAX]; BOOL known = dir && MSFDPath(dirfd(dir), path);
+    char path[PATH_MAX]; BOOL known = atomic_load(&g_verboseSaveDiagnostics) && dir && MSFDPath(dirfd(dir), path);
     int r = k_closedir(dir), e = errno;
     if (known) MSNoteSaveResult("closedir", path, r != 0, e);
     errno = e; return r;
@@ -3411,7 +3421,7 @@ int ms_lstat(const char *path, struct stat *st) { MS_CASE_RETRY(k_lstat(path, st
 int ms_fstat(int fd, struct stat *st) __asm("_fstat");
 int ms_fstat(int fd, struct stat *st) {
     int r = k_fstat(fd, st), e = errno; char path[PATH_MAX];
-    if (MSFDPath(fd, path)) MSNoteSaveResult("fstat", path, r != 0, e);
+    if ((atomic_load(&g_verboseSaveDiagnostics) || (r != 0 && e != ENOENT)) && MSFDPath(fd, path)) MSNoteSaveResult("fstat", path, r != 0, e);
     errno = e; return r;
 }
 int ms_mkdir(const char *path, mode_t mode) __asm("_mkdir");
@@ -3432,7 +3442,8 @@ ssize_t ms_readlink(const char *path, char *buf, size_t cap) {
     MSNoteSaveResult("readlink", path, r < 0, e); errno = e; return r;
 }
 
-/* Optional path experiment. Use a unique symlink INSIDE LiveContainer's own
+/* Device-verified V2 path workaround, automatic in recognised LiveContainer layouts in V3.
+ * Use a unique symlink INSIDE LiveContainer's own
  * Documents/Data directory, targeting this guest's existing home. Never move,
  * copy or delete saves, overwrite an existing path, or modify global HOME.
  * Only the retargeted game gets a shorter home from getenv/getpwuid_r. */
@@ -3443,36 +3454,38 @@ static BOOL MSHomeMatch(const char *a, const char *b) {
     if (!strncmp(b, "/private/var/", 13)) b += 8;
     return strcmp(a,b) == 0;
 }
-static void MSPrepareShortSaveHome(void) {
-    if (![[NSUserDefaults standardUserDefaults] boolForKey:@"CyPortShortSavePath"]) {
-        MSLogf(@"save short path: off"); return;
-    }
+static MSSavePathState MSCheckShortSaveHome(BOOL enabled, NSString *__autoreleasing *home, NSString *__autoreleasing *alias) {
     NSString *support = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
-    if (!support || ![support hasSuffix:@"/Library/Application Support"]) { MSLogf(@"save short path: unexpected support directory; unchanged"); return; }
-    NSString *home = [[support stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
-    NSString *parent = [home stringByDeletingLastPathComponent];
-    NSString *guestID = home.lastPathComponent;
-    if (![parent hasSuffix:@"/Documents/Data/Application"] || ![[NSUUID alloc] initWithUUIDString:guestID]) {
-        MSLogf(@"save short path: LiveContainer guest layout not recognised; unchanged"); return;
+    return MSSavePathEvaluate(support, MSIsLiveContainer(), enabled, k_lstat, k_stat, symlink, home, alias);
+}
+
+/* SwiftUI preflight: verify or create the same harmless alias used at PLAY.
+ * This does not set the game-visible home or change global HOME. */
+__attribute__((visibility("default"))) int MSSavePathPreview(int enabled) {
+    return (int)MSCheckShortSaveHome(enabled != 0, NULL, NULL);
+}
+
+static void MSPrepareShortSaveHome(void) {
+    atomic_store(&g_verboseSaveDiagnostics, [MSConfig()[@"SaveDiagnostics"] boolValue]);
+    BOOL enabled = MSSavePathEnabled(NSUserDefaults.standardUserDefaults);
+    NSString *home = nil, *alias = nil;
+    MSSavePathState state = MSCheckShortSaveHome(enabled, &home, &alias);
+    switch (state) {
+        case MSSavePathStandard: MSLogf(@"save compatibility: standard path (standalone)"); return;
+        case MSSavePathDisabled: MSLogf(@"save compatibility: disabled by user"); return;
+        case MSSavePathUnavailable: MSLogf(@"save compatibility: unavailable - unsupported layout or alias verification failed; standard path retained"); return;
+        case MSSavePathReady: break;
     }
-    NSString *data = [parent stringByDeletingLastPathComponent];
-    NSString *token = [[guestID stringByReplacingOccurrencesOfString:@"-" withString:@""] lowercaseString];
-    NSString *alias = [data stringByAppendingPathComponent:[@"s-" stringByAppendingString:[token substringToIndex:16]]];
-    if ([alias hasPrefix:@"/private/var/"]) alias = [alias substringFromIndex:8];
-    if (alias.length >= home.length) { MSLogf(@"save short path: alias not shorter; unchanged"); return; }
-    const char *ap = alias.fileSystemRepresentation, *hp = home.fileSystemRepresentation;
-    struct stat st, target, actual;
-    if (k_lstat(ap, &st) != 0) {
-        if (errno != ENOENT || symlink(hp, ap) != 0 || k_lstat(ap, &st) != 0) {
-            MSLogf(@"save short path: cannot create alias (errno=%d); unchanged", errno); return;
-        }
+    // Prepare on the launcher thread before the game starts, and keep the strings
+    // alive for the entire process. Preserve the exact V2 getenv/getpwuid_r rules.
+    char *normal = strdup(home.fileSystemRepresentation), *shorter = strdup(alias.fileSystemRepresentation);
+    if (!normal || !shorter) {
+        free(normal); free(shorter);
+        MSLogf(@"save compatibility: unable to allocate home strings; standard path retained"); return;
     }
-    if (!S_ISLNK(st.st_mode) || k_stat(ap, &target) != 0 || k_stat(hp, &actual) != 0 ||
-        target.st_dev != actual.st_dev || target.st_ino != actual.st_ino) {
-        MSLogf(@"save short path: existing alias does not point to this guest; unchanged"); return;
-    }
-    g_normalSaveHome = strdup(hp); g_shortSaveHome = strdup(ap);
-    MSLogf(@"save short path: verified home alias %zu -> %zu chars; saves stay in place", strlen(hp), strlen(ap));
+    g_normalSaveHome = normal; g_shortSaveHome = shorter;
+    MSLogf(@"save compatibility: ACTIVE (LiveContainer), verified home alias %zu -> %zu chars; saves stay in place",
+           strlen(normal), strlen(shorter));
 }
 char *ms_getenv(const char *name) __asm("_getenv");
 char *ms_getenv(const char *name) {
@@ -3480,7 +3493,7 @@ char *ms_getenv(const char *name) {
     char *r = k_getenv ? k_getenv(name) : NULL; int e = errno;
     if (name && !strcmp(name, "HOME")) {
         BOOL use = g_shortSaveHome && MSHomeMatch(r, g_normalSaveHome);
-        static _Atomic unsigned n; if (n++ < 16) MSLogf(@"save home: getenv HOME len=%zu alias=%s", r ? strlen(r) : 0, use ? "yes" : "no");
+        static _Atomic unsigned n; if ((use || atomic_load(&g_verboseSaveDiagnostics)) && n++ < (atomic_load(&g_verboseSaveDiagnostics) ? 16 : 1)) MSLogf(@"save home: getenv HOME len=%zu alias=%s", r ? strlen(r) : 0, use ? "yes" : "no");
         if (use) r = g_shortSaveHome;
     }
     errno = e; return r;
@@ -3493,7 +3506,7 @@ int ms_getpwuid_r(uid_t uid, struct passwd *pw, char *buf, size_t cap, struct pa
     if (r == 0 && out && *out && (*out)->pw_dir) {
         char *dir = (*out)->pw_dir;
         BOOL use = g_shortSaveHome && MSHomeMatch(dir, g_normalSaveHome) && strlen(g_shortSaveHome) <= strlen(dir);
-        static _Atomic unsigned n; if (n++ < 16) MSLogf(@"save home: getpwuid_r len=%zu alias=%s", strlen(dir), use ? "yes" : "no");
+        static _Atomic unsigned n; if ((use || atomic_load(&g_verboseSaveDiagnostics)) && n++ < (atomic_load(&g_verboseSaveDiagnostics) ? 16 : 1)) MSLogf(@"save home: getpwuid_r len=%zu alias=%s", strlen(dir), use ? "yes" : "no");
         if (use) memcpy(dir, g_shortSaveHome, strlen(g_shortSaveHome) + 1);
     }
     errno = e; return r;
@@ -6403,7 +6416,7 @@ static void MSOpenLog(void) {
     }
     MSLogf(@"---- launch: %@ iOS %@ (%@), %.0f MB RAM", UIDevice.currentDevice.model, UIDevice.currentDevice.systemVersion, @"MacShim", (g_realMemBytes ?: NSProcessInfo.processInfo.physicalMemory) / 1048576.0);
     MSLogInstallInfo();
-    MSLogf(@"build: CyPort 1.6.1 Save Test v2");
+    MSLogf(@"build: CyPort 1.6.1 V3 - LiveContainer Fix Edition");
 }
 
 
