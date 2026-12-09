@@ -2201,9 +2201,25 @@ static void MSWriteStreamingIni(void) {
     if (old && ![old hasPrefix:mark]) { MSLogf(@"streaming: %@ is the user's own - left alone", p.lastPathComponent); return; }
     if ([MSConfig()[@"StreamingTweaks"] isEqual:@NO]) { if (old) [NSFileManager.defaultManager removeItemAtPath:p error:nil]; MSLogf(@"streaming: engine defaults (StreamingTweaks = NO)"); return; }
     double ms = MSCfgD(@"StreamingMsPerFrame", 6); long nodes = (long)MSCfgD(@"StreamingNodesPerFrame", 200);
-    NSString *ini = [NSString stringWithFormat:@"%@ (written by CyPort at every start - delete this line to keep your own edits)\n"
+    NSMutableString *ini = [NSMutableString stringWithFormat:@"%@ (written by CyPort at every start - delete this line to keep your own edits)\n"
                      "; engine defaults 12 ms / 300 nodes per frame; spread over more frames for steadier FPS in the open world\n"
                      "[Streaming]\nTimeLimitStreamedPerFrame = %.1f\nMaxNodesPerFrame = %ld\n", mark, ms, nodes];
+    /* "Extra performance" on the start screen (CyPortGraphicsTrim, plist GraphicsTrim): effects the game's own Low
+       still draws, off through the engine's feature switches. GPU time each one saved in a city scene, measured by
+       CyPort-Android (same Mac build, Adreno GPU): volumetric fog + clouds ~6.7 ms, SSAO + GI ~4.7 ms, post effects
+       ~1.2 ms, screen-space reflections ~1 ms, the sharpening pass after TAA ~0.3 ms. GI off also saves ~150 MB of
+       GPU memory. 1 = Lighter, 2 = Potato. */
+    long trim = (long)MSCfgD(@"GraphicsTrim", [NSUserDefaults.standardUserDefaults integerForKey:@"CyPortGraphicsTrim"]);
+    if (trim > 0) {
+        NSMutableArray *off = [@[ @"VolumetricFog", @"SSAO", @"ConstrastAdaptiveSharpening" ] mutableCopy];    /* (sic: the engine's spelling) */
+        if (trim > 1) [off addObjectsFromArray:@[ @"DistantVolFog", @"VolumetricClouds", @"DistantGI", @"ScreenSpaceReflection",
+                                                   @"ScreenSpacePlanarReflection", @"Bloom", @"DepthOfField", @"MotionBlur",
+                                                   @"ChromaticAberration", @"FilmGrain", @"Vignette", @"ImageBasedFlares",
+                                                   @"DistantShadows", @"ContactShadows" ]];
+        [ini appendFormat:@"; Extra performance: %@\n[Developer/FeatureToggles]\n", trim > 1 ? @"Potato" : @"Lighter"];
+        for (NSString *k in off) [ini appendFormat:@"%@ = false\n", k];
+        MSLogf(@"extra performance: %@ - off: %@", trim > 1 ? @"Potato" : @"Lighter", [off componentsJoinedByString:@", "]);
+    }
     if ([old isEqualToString:ini]) return;
     [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     if ([ini writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil]) MSLogf(@"streaming: at most %.1f ms and %ld nodes per frame (user.ini)", ms, nodes);

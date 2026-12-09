@@ -75,7 +75,7 @@ final class MSPadPoller {
 
 /// what the controller can stand on, in the order it is on the screen
 private enum LFocus: Hashable {
-    case mods, resolution, overlay, smoothPacing, gameThread, lowLatency, frameGen, memoryHeadroom, phoneRumble, vibration, triggers, kbm
+    case mods, resolution, overlay, smoothPacing, gameThread, lowLatency, frameGen, memoryHeadroom, graphicsTrim, phoneRumble, vibration, triggers, kbm
     case lookMode, touchHaptics, silentSound, mixAudio, sensitivity, mouseSpeed, restore, cloudStore, cloudAction, signOut, importSaves, shortSavePath
     case play, update
 }
@@ -190,7 +190,7 @@ private final class LauncherModel: ObservableObject {
     private let pad = MSPadPoller()
 
     var rows: [LFocus] {
-        var r: [LFocus] = [.mods, .resolution, .overlay, .smoothPacing, .gameThread, .lowLatency, .frameGen, .memoryHeadroom, .phoneRumble,
+        var r: [LFocus] = [.mods, .resolution, .overlay, .smoothPacing, .gameThread, .lowLatency, .frameGen, .memoryHeadroom, .graphicsTrim, .phoneRumble,
                            .vibration, .triggers, .kbm, .lookMode, .touchHaptics, .silentSound, .mixAudio, .sensitivity, .mouseSpeed, .restore, .cloudStore, .cloudAction]
         if cloudOn && !syncing { r.append(.signOut) }
         return r + [.importSaves] + (Self.inLiveContainer ? [.shortSavePath] : []) + [.play, .update]
@@ -304,6 +304,9 @@ private struct LauncherView: View {
     @AppStorage("CyPortPhoneRumble") private var phoneRumble = true
     /// read by the shim (MSHeadroomOn): the game is told 6 GB of RAM and at most 5 GB for the GPU (long sessions on 12 GB phones)
     @AppStorage("CyPortMemoryHeadroom") private var memoryHeadroom = false
+    /// read by the shim (MSWriteStreamingIni): 0 the game's own effects, 1 Lighter, 2 Potato - effects the game's menu
+    /// can't turn off, switched off in engine/config/platform/mac/user.ini at Play
+    @AppStorage("CyPortGraphicsTrim") private var graphicsTrim = 0
     /// read by the shim (MSPrepareShortSaveHome): in LiveContainer the game sees a shorter home folder (a link to the same
     /// folder), because with LiveContainer's long path the Load Game list stays empty
     @AppStorage("CyPortLiveContainerSaveFix") private var shortSavePath = true
@@ -327,6 +330,7 @@ private struct LauncherView: View {
         case .lowLatency: flip($lowLatency)
         case .frameGen: flip($appleFrameGen)
         case .memoryHeadroom: flip($memoryHeadroom)
+        case .graphicsTrim: graphicsTrim = k == .a ? (graphicsTrim + 1) % 3 : max(0, min(2, graphicsTrim + (k == .right ? 1 : -1)))
         case .phoneRumble: flip($phoneRumble)
         case .vibration: flip($vibration)
         case .triggers: flip($adaptiveTriggers)
@@ -354,7 +358,7 @@ private struct LauncherView: View {
         if let i = model.notes.firstIndex(of: "recommended") { model.resolution = i }
         model.overlay = 1
         smoothPacing = true; gameThread = true; lowLatency = false; appleFrameGen = false
-        vibration = true; adaptiveTriggers = true; kbmWithController = false; phoneRumble = true; memoryHeadroom = UserDefaults.standard.bool(forKey: "CyPortHeadroomAuto")
+        vibration = true; adaptiveTriggers = true; kbmWithController = false; phoneRumble = true; memoryHeadroom = UserDefaults.standard.bool(forKey: "CyPortHeadroomAuto"); graphicsTrim = 0
         lookMode = 2; touchHaptics = true; lookSensitivity = 1.5; mouseSpeed = 1
         silentModeSound = true; mixAudio = false; shortSavePath = true
         let d = UserDefaults.standard
@@ -554,6 +558,26 @@ private struct LauncherView: View {
                               note: appleFrameGen ? "Apple's MetalFX frame generation is on in the game. Turning it off in the game turns this off too." : "Off: no Apple frame generation.")
                     switchRow(.memoryHeadroom, "Memory headroom", icon: "memorychip", isOn: $memoryHeadroom,
                               note: memoryHeadroom ? "The game plans with less memory, so iOS is less likely to close it in long sessions. Takes full effect the next time you open the app." : "Off: the game uses what Metal recommends. Turn on if the game closes by itself after a while.")
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("Extra performance", systemImage: "gauge.with.dots.needle.67percent")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.7))
+                        Picker("Extra performance", selection: $graphicsTrim) {
+                            Text("Game").tag(0)
+                            Text("Lighter").tag(1)
+                            Text("Potato").tag(2)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 300)
+                        .padFocus(on(.graphicsTrim), radius: 9)
+                        Text(["Off: the graphics are what the game's own settings say.",
+                              "Turns off effects the game's Low still draws: volumetric fog, ambient occlusion, sharpening. Clouds and lighting stay.",
+                              "Also no clouds, distant light bounce, reflections, bloom, blur, film effects, distant and contact shadows. Flatter picture, most FPS."][graphicsTrim])
+                            .font(.caption).foregroundStyle(.white.opacity(0.5)).frame(width: 300, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .id(LFocus.graphicsTrim)
                     switchRow(.phoneRumble, "Phone vibration", icon: "iphone.radiowaves.left.and.right", isOn: $phoneRumble,
                               note: phoneRumble ? "With touch controls the phone rumbles like a controller would (explosions, gunfire, crashes). Off while a controller is connected." : "Off: the phone doesn't rumble.")
                     switchRow(.vibration, "Controller vibration", icon: "gamecontroller", isOn: $vibration,

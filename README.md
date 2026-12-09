@@ -206,6 +206,8 @@ while loading. If it is killed with no crash log, the memory limit is still the 
 | `CoolMode` = NO | keep all of the engine's job workers on the performance cores (by default 3 of the 5 run on the efficiency cores) |
 | `CoolFastWorkers` (number, default 2) | how many job workers stay on the performance cores in cool mode |
 | `StreamingTweaks` = NO | the engine's own open-world streaming limits (12 ms / 300 nodes per frame) instead of CyPort's `user.ini` |
+| `GraphicsTrim` = 0 / 1 / 2 | "Extra performance" on the start screen: 1 (Lighter) turns off volumetric fog, ambient occlusion and the sharpening pass; 2 (Potato) also clouds, distant GI, reflections, bloom, blur, film effects, distant and contact shadows (written to `user.ini`) |
+| `SaveDiagnostics` = YES | log every save file call (`save fs:` / `save dir:` lines) |
 | `StreamingMsPerFrame` (default 6), `StreamingNodesPerFrame` (default 200) | CyPort's streaming limits |
 | `FrameRate` = 30 / 40 / 60 | CyPort holds this frame rate itself (with even frame pacing) instead of the game's setting |
 | `SmoothPacing` = YES / NO, `LowLatency` = YES / NO | override the start screen's switches |
