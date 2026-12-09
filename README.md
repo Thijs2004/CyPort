@@ -4,7 +4,7 @@
 <p align="center"><b>Run your own copy of Cyberpunk 2077 for Mac natively on iPhone and iPad.</b><br>
 No emulation, no streaming: the Apple Silicon Mac build runs directly on iOS / iPadOS.</p>
 
-> **CyPort contains no game files.** You need your own legally bought copy of *Cyberpunk 2077* for Mac (GOG, version 2.3.1).
+> **CyPort contains no game files.** You need your own legally bought copy of *Cyberpunk 2077* for Mac (GOG 2.3.1, 2.5 or 2.51).
 > The app is built on your Mac from that copy. CyPort is an independent fan project and is **not affiliated with or endorsed by
 > CD PROJEKT RED**. *Cyberpunk 2077* is a trademark of CD PROJEKT S.A.
 
@@ -17,7 +17,8 @@ No emulation, no streaming: the Apple Silicon Mac build runs directly on iOS / i
 
 | | |
 |---|---|
-| Cyberpunk **2.3.1 and 2.5** (GOG Mac; Steam Mac data works too) – one app, it picks the version that fits your game files | ✅ new |
+| Cyberpunk **2.3.1, 2.5 and 2.51** (GOG Mac; Steam Mac data works too) – one app, it picks the version that fits your game files | ✅ 2.51 new in 1.7 |
+| Update your game to a newer version from the start screen (only the changed files are downloaded) | ✅ new |
 | Boots, main menu, user agreement, settings | ✅ works |
 | Gameplay (loading saves, driving, combat) | ✅ works |
 | On-screen controls (virtual gamepad + touch-as-mouse in menus) | ✅ works, now with a layout editor (✎) |
@@ -57,7 +58,7 @@ M-series iPads have more RAM and better cooling and should run it as well or bet
 
 ### To build it
 - A **Mac** with **Xcode 16 or newer** (Xcode 27 tested) and Python 3.
-- **Cyberpunk 2077 for Mac from GOG, version 2.3.1**, downloaded on that Mac (the `Cyberpunk 2077` folder with `Cyberpunk2077.app`, `archive`, `engine`, `r6`).
+- **Cyberpunk 2077 for Mac from GOG, version 2.3.1, 2.5 or 2.51**, downloaded on that Mac (the `Cyberpunk 2077` folder with `Cyberpunk2077.app`, `archive`, `engine`, `r6`).
   - **Steam version 2.5.0** (Mac): launches and plays (tested on an iPhone Duo, game data copied over USB). The mouse gate
     address is picked per build, and the build check now fails if the game needs an AppKit symbol the shim doesn't provide.
   - Epic / Mac App Store copies: **untested**. The game data is probably the same for the same version, but CyPort's patches
@@ -207,6 +208,9 @@ while loading. If it is killed with no crash log, the memory limit is still the 
 | `CoolFastWorkers` (number, default 2) | how many job workers stay on the performance cores in cool mode |
 | `StreamingTweaks` = NO | the engine's own open-world streaming limits (12 ms / 300 nodes per frame) instead of CyPort's `user.ini` |
 | `GraphicsTrim` = 0 / 1 / 2 | "Extra performance" on the start screen: 1 (Lighter) turns off volumetric fog, ambient occlusion and the sharpening pass; 2 (Potato) also clouds, distant GI, reflections, bloom, blur, film effects, distant and contact shadows (written to `user.ini`) |
+| `ParkedCars` (0–1) | "Fewer parked cars" on the start screen: share of parking spots with a car (switch = 0.3, game 0.8) |
+| `MipBias` (number) | "Lighter textures" on the start screen: texture mip bias (switch = 0, sharpness that fits the screen) |
+| `ShaderCache` = NO / `ShaderCacheMax` (default 4000) | CyPort's own shader cache (kept across reinstalls) off / most pipelines added per run |
 | `SaveDiagnostics` = YES | log every save file call (`save fs:` / `save dir:` lines) |
 | `StreamingMsPerFrame` (default 6), `StreamingNodesPerFrame` (default 200) | CyPort's streaming limits |
 | `FrameRate` = 30 / 40 / 60 | CyPort holds this frame rate itself (with even frame pacing) instead of the game's setting |
@@ -245,7 +249,7 @@ Mod support was built by **Lucas Prado ([@LucasPrado97](https://github.com/Lucas
 **For players, in short:** download a mod from Nexus on the phone, tap **Mods → Import mod…**, pick the file, tap **Play**.
 No Mac and no signing are needed for mods.
 
-**What works (GOG 2.3.1, GOG 2.5 and Steam 2.5.0 game files):**
+**What works (GOG 2.3.1, GOG 2.5 / 2.51 and Steam 2.5.0 game files):**
 - `.archive` mods: outfits, textures, cars, weapon skins, replacers
 - `.reds` script mods without framework requirements, compiled on the phone in about a second (a script that doesn't
   compile is undone, and the game keeps its scripts)
