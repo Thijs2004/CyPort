@@ -161,6 +161,17 @@ private final class LauncherModel: ObservableObject {
         }
     }
     var dataNeedsUpdate: Bool { switch dataStatus { case .update, .windows, .missing: return true; default: return false } }
+    /// a newer game version inside this app than the game data (Games/2.51 next to Games/2.5, data still 2.5): offered
+    /// as "Update to Cyberpunk 2.51" - the Update screen then brings the data to it from the store the player signs in to
+    var newerInApp: GameData.Version? {
+        guard let r = GameData.running else { return nil }
+        return GameData.versions.first { $0.number > r.number }                // versions are sorted newest first
+    }
+    /// opens the Update screen; with a version, set to bring the game data to that one
+    func openUpdate(to v: GameData.Version? = nil) {
+        if let v { GameData.select(v) }
+        updating = true
+    }
     let onPlay: (Int, Int) -> Void
 
     /// the PLAY button (and the controller's Menu button)
@@ -247,7 +258,7 @@ private final class LauncherModel: ObservableObject {
         let d = k == .left ? -1 : 1
         switch f {
         case .play: if k == .a { play() }
-        case .update: if k == .a, gameRoot != nil { updating = true }
+        case .update: if k == .a, gameRoot != nil { openUpdate(to: dataNeedsUpdate ? nil : newerInApp) }
         case .mods: if k == .a, gameRoot != nil { showMods = true }
         case .resolution:
             let n = resolutions.count
@@ -409,6 +420,22 @@ private struct LauncherView: View {
                 }
                 .disabled(model.starting || model.gameRoot == nil)
                 .padFocus(on(.update), color: .white, width: 3)
+            } else if let v = model.newerInApp {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    model.openUpdate(to: v)
+                } label: {
+                    Label("UPDATE TO CYBERPUNK \(v.name)", systemImage: "arrow.down.circle")
+                        .font(.subheadline.weight(.heavy)).tracking(1)
+                        .foregroundStyle(.black)
+                        .frame(width: 300, height: 42)
+                        .background(cyberYellow, in: RoundedRectangle(cornerRadius: 10))
+                }
+                .disabled(model.starting || model.gameRoot == nil)
+                .padFocus(on(.update), color: .white, width: 3)
+                Text("Your game data is \(GameData.running?.name ?? "older"). Update with the store you bought it on (Steam or GOG): only the changed files are downloaded, and your saves carry over. PLAY keeps \(GameData.running?.name ?? "this version") until then.")
+                    .font(.caption).foregroundStyle(.white.opacity(0.55))
+                    .fixedSize(horizontal: false, vertical: true).frame(width: 300, alignment: .leading)
             } else {
                 Button { model.updating = true } label: {
                     Label("Game files & version", systemImage: "checkmark.seal").font(.caption.weight(.semibold))

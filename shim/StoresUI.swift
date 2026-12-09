@@ -77,9 +77,10 @@ final class StoreModel: ObservableObject {
                 switch s {
                 case .steam: p = try await SteamStore.shared.plan(progress: say)
                 case .gog:
-                    if gogBuilds.isEmpty {
-                        gogBuilds = try await GOGStore.shared.builds()
-                        gogBuild = gogBuilds.first { $0.id == GameData.expected?.gogBuild } ?? GOGStore.preferred(gogBuilds)   // the very build of the app's game program
+                    if gogBuilds.isEmpty { gogBuilds = try await GOGStore.shared.builds() }
+                    // the very build of the app's game program - again each time, since the Update screen can switch version
+                    if gogBuild == nil || updateRoot != nil {
+                        gogBuild = gogBuilds.first { $0.id == GameData.expected?.gogBuild } ?? GOGStore.preferred(gogBuilds)
                     }
                     guard let b = gogBuild else { throw StoreError("GOG lists no Mac version of the game.") }
                     p = try await GOGStore.shared.plan(build: b, progress: say)
@@ -243,7 +244,12 @@ struct StoreView: View {
                 }
                 .padding(14).background(Color.white.opacity(0.07)).cornerRadius(12)
             }
-            ForEach(StoreKind.allCases) { s in
+            if model.updateRoot != nil, let sel = GameData.selected, sel.name != GameData.running?.name {
+                Text("Updating to Cyberpunk \(sel.name). Use the store you're signed in to: Steam and GOG both work, only the files that changed are downloaded.")
+                    .font(.subheadline.bold()).foregroundColor(.yellow)
+            }
+            // the stores you're signed in to first: that's the account the update comes from
+            ForEach(StoreKind.allCases.sorted { $0.signedIn && !$1.signedIn }) { s in
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(s.rawValue).font(.headline).foregroundColor(.white)
