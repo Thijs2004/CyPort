@@ -7,7 +7,7 @@ Finds the GOG Mac build whose executable is the one being packaged (md5), then l
 with its size and chunk checksums (GOG's public build metadata; no sign-in). The app uses it to tell whether the game
 data on the phone matches (start screen) and to update only the files that differ (Update Cyberpunk), from GOG or Steam.
 """
-import hashlib, json, sys, urllib.request, zlib
+import hashlib, json, os, shutil, sys, urllib.request, zlib
 
 PRODUCT, PL = "1423049311", "1256837418"
 DATA_DIRS = ("archive", "engine", "r6")
@@ -31,6 +31,10 @@ def main(app, out):
     md5 = hashlib.md5(open(exe, "rb").read()).hexdigest()
     import plistlib
     short = plistlib.load(open(app.rstrip("/") + "/Contents/Info.plist", "rb")).get("CFBundleShortVersionString", "?")
+    # a copy next to the game app, so later builds of the same game program need no network
+    cache = os.path.join(os.path.dirname(app.rstrip("/")), ".CyPortData-%s.json" % md5)
+    if os.path.exists(cache):
+        shutil.copyfile(cache, out); print("game program: data list from %s (saved earlier)" % os.path.basename(cache)); return
     builds = get("https://content-system.gog.com/products/%s/os/osx/builds?generation=2" % PRODUCT)["items"]
     # most likely first: same version number
     builds.sort(key=lambda b: digits(b["version_name"]) != digits(short))
@@ -62,6 +66,8 @@ def main(app, out):
             print("  GOG %s: different game program" % b["version_name"]); continue
         json.dump({"version": b["version_name"], "gogBuild": b["build_id"], "exeMD5": md5, "files": files},
                   open(out, "w"), separators=(",", ":"))
+        try: shutil.copyfile(out, cache)
+        except OSError: pass
         print("game program = GOG %s (build %s): %d data files, %.1f GB" % (b["version_name"], b["build_id"], len(files),
               sum(f["size"] for f in files.values()) / 1e9))
         return
