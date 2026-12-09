@@ -624,6 +624,8 @@ static const MSGameAddrs kMSGames[] = {
     /* 2.5: the input state is a function-local static now (getter 0x10190339c, built on first use; gate getter
        0x101903ecc = ldrb [x0,#0x39] as before). Free hook not ported (Quarantine is an opt-in debug aid). */
     { "02276ae5fd350073a0dd7babf0839145", "2.5 (GOG Mac)", 0x108601f91, 0x108601f58, 0, 0 },
+    /* 2.51: same input-state getter / gate accessor pair (0x103befa6c, 0x103bf059c - 0xb30 apart, as in 2.5) */
+    { "fa166be42ed493e6731425d91a975aa6", "2.51 (GOG Mac)", 0x109117cd1, 0x109117c98, 0, 0 },
 };
 static BOOL MSIsMultiGame(void) {                         /* Games/<version>/ in the bundle: the starter picks one */
     static int m = -1;
