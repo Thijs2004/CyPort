@@ -15,6 +15,10 @@ import Security
 import UIKit
 import zlib
 
+@_silgen_name("MSSaveZipExtract")   // shim/ModManagerCore.c: ZIP only, no links, size-capped
+private func MSSaveZipExtract(_ src: UnsafePointer<CChar>, _ dst: UnsafePointer<CChar>, _ maxBytes: Int64,
+                              _ err: UnsafeMutablePointer<CChar>, _ cap: Int) -> Int32
+
 /// one save file in a cloud: "ManualSave-3/sav.dat", when it was saved there, and how to download it
 struct CloudFile {
     let rel: String
@@ -99,51 +103,104 @@ enum GameCloud {
         localFiles().map { "\($0.rel)|\($0.modified.timeIntervalSince1970)" }.sorted().joined(separator: "\n")
     }
 
+    /// "save audit:" lines in macshim.log at Play and after an import: which slots the phone has and whether each one
+    /// looks complete (sav.dat, metadata). Read-only.
+    static func auditLocalSaves() {
+        let fm = FileManager.default
+        guard let kids = try? fm.contentsOfDirectory(at: saves, includingPropertiesForKeys: [.isDirectoryKey]) else {
+            log("save audit: no saves folder yet (path \(saves.path.utf8.count) characters)"); return
+        }
+        let slots = kids.filter { isSlot($0.lastPathComponent) && (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+        log("save audit: \(slots.count) slot(s), saves path \(saves.path.utf8.count) characters")
+        for slot in slots.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }).prefix(60) {
+            log("save audit: \(slot.lastPathComponent): \(SaveSlotAudit.inspect(slot).summary)")
+        }
+    }
+
     private static var backupDir: URL?
-    /// moves a phone slot out of the way (into this session's saves-backup-<date>) before it's replaced
+    /// moves a phone slot out of the way (into this session's saves-backup-<date>) before it's replaced; importing the
+    /// same slot twice in one session starts a new backup folder, so the first backup is never overwritten
     static func backUp(slot: String) throws {
         let fm = FileManager.default, src = saves.appendingPathComponent(slot)
         guard fm.fileExists(atPath: src.path) else { return }
-        if backupDir == nil {
+        if backupDir == nil || fm.fileExists(atPath: backupDir!.appendingPathComponent(slot).path) {
             let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd-HHmmss"
-            backupDir = saves.deletingLastPathComponent().appendingPathComponent("saves-backup-\(f.string(from: Date()))", isDirectory: true)
+            var dir = saves.deletingLastPathComponent().appendingPathComponent("saves-backup-\(f.string(from: Date()))", isDirectory: true)
+            if fm.fileExists(atPath: dir.path) { dir = dir.deletingLastPathComponent().appendingPathComponent(dir.lastPathComponent + "-" + UUID().uuidString.prefix(8)) }
+            backupDir = dir
         }
-        let dst = backupDir!.appendingPathComponent(slot)
         try fm.createDirectory(at: backupDir!, withIntermediateDirectories: true)
-        if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
-        try fm.moveItem(at: src, to: dst)
+        try fm.moveItem(at: src, to: backupDir!.appendingPathComponent(slot))
     }
 
-    /// "Import saves…" on the start screen: folders picked in Files - a save slot ("ManualSave-3") or any folder that has
-    /// slots in it (the Mac's or PC's "Cyberpunk 2077" saves folder, or the "CD Projekt Red" folder above it). Same
-    /// format on Mac, PC and phone. A phone slot with the same name goes to saves-backup-<date> first. Imported slots
-    /// get the current time, so a cloud sync sees them as the newest and doesn't put the cloud's copy back over them.
-    /// Returns the number of slots imported.
-    static func importSaves(from picked: [URL]) throws -> Int {
+    struct ImportResult {
+        var imported = 0, identical = 0, skipped = 0
+        var message: String {
+            if imported + identical + skipped == 0 { return "No saves found there. Pick a save folder (like ManualSave-3), the folder that holds them, or a ZIP of them." }
+            var parts: [String] = []
+            if imported > 0 { parts.append("Imported \(imported) save\(imported == 1 ? "" : "s"). Load them from Load Game in the game.") }
+            if identical > 0 { parts.append("\(identical) already on the phone.") }
+            if skipped > 0 { parts.append("\(skipped) skipped (incomplete or has links - see macshim.log).") }
+            return parts.joined(separator: " ")
+        }
+    }
+
+    /// "Import saves…" on the start screen: folders or ZIPs picked in Files - a save slot ("ManualSave-3") or anything
+    /// that has slots in it (the Mac's or PC's "Cyberpunk 2077" saves folder, the "CD Projekt Red" folder above it, a
+    /// ZIP of either). Same format on Mac, PC and phone. Each slot is copied next to the saves folder first and only
+    /// moved in when the copy is complete; a phone slot with the same name goes to saves-backup-<date> first (an
+    /// identical one is left alone). Imported slots get the current time, so a cloud sync sees them as the newest and
+    /// doesn't put the cloud's copy back over them.
+    static func importSaves(from picked: [URL]) throws -> ImportResult {
+        guard claim() else { throw StoreError("Saves are syncing right now - try the import again in a moment.") }
+        defer { release() }
         let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey]
         func slots(in dir: URL, depth: Int) -> [URL] {
+            guard let v = try? dir.resourceValues(forKeys: keys), v.isDirectory == true, v.isSymbolicLink != true else { return [] }
             if isSlot(dir.lastPathComponent) { return [dir] }
-            guard depth > 0, let kids = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey]) else { return [] }
-            return kids.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
-                .flatMap { slots(in: $0, depth: depth - 1) }
+            guard depth > 0, let kids = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]) else { return [] }
+            return kids.sorted { $0.lastPathComponent < $1.lastPathComponent }.flatMap { slots(in: $0, depth: depth - 1) }
         }
         try fm.createDirectory(at: saves, withIntermediateDirectories: true)
-        var n = 0
+        var r = ImportResult()
         for url in picked {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            let found = slots(in: url, depth: 3)
-            for src in found where fm.fileExists(atPath: src.appendingPathComponent("sav.dat").path) {
-                let slot = src.lastPathComponent, dst = saves.appendingPathComponent(slot)
+            var root = url, scratch: URL?
+            defer { if let t = scratch { try? fm.removeItem(at: t) } }
+            if url.pathExtension.lowercased() == "zip" {
+                let t = fm.temporaryDirectory.appendingPathComponent("cyport-save-zip-\(UUID().uuidString)", isDirectory: true)
+                try fm.createDirectory(at: t, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                scratch = t
+                var err = [CChar](repeating: 0, count: 1024)
+                let n = url.path.withCString { src in t.path.withCString { dst in
+                    err.withUnsafeMutableBufferPointer { MSSaveZipExtract(src, dst, 1 << 30, $0.baseAddress!, $0.count) } } }
+                guard n >= 0 else { throw StoreError("ZIP: \(String(cString: err))") }
+                log("import saves: \(url.lastPathComponent) unpacked, \(n) files")
+                root = t
+            }
+            let found = slots(in: root, depth: 6)
+            for src in found {
+                let slot = src.lastPathComponent, dst = saves.appendingPathComponent(slot, isDirectory: true)
+                guard SaveSlotAudit.regularTree(src) else { r.skipped += 1; log("import saves: \(slot) skipped - has links or unreadable files"); continue }
+                let audit = SaveSlotAudit.inspect(src)
+                guard audit.readable else { r.skipped += 1; log("import saves: \(slot) skipped - \(audit.summary)"); continue }
+                if fm.fileExists(atPath: dst.path), SaveSlotAudit.sameFiles(src, dst) { r.identical += 1; continue }
+                let staging = saves.deletingLastPathComponent().appendingPathComponent(".cyport-import-\(UUID().uuidString)", isDirectory: true)
+                defer { try? fm.removeItem(at: staging) }
+                try fm.copyItem(at: src, to: staging)
                 try backUp(slot: slot)
-                try fm.copyItem(at: src, to: dst)
+                try fm.moveItem(at: staging, to: dst)
                 let now = Date()
                 for f in localFiles().filter({ $0.rel.hasPrefix(slot + "/") }) { try? fm.setAttributes([.modificationDate: now], ofItemAtPath: f.url.path) }
-                n += 1
+                r.imported += 1
+                log("import saves: \(slot): \(audit.summary)")
             }
-            log("import saves from \(url.lastPathComponent): \(found.count) slot folder(s) found, \(n) imported so far")
+            log("import saves from \(url.lastPathComponent): \(found.count) slot folder(s) found, \(r.imported) imported so far")
         }
-        return n
+        auditLocalSaves()
+        return r
     }
 
     /// once: an earlier version put old phone saves back and then sent them over the cloud's. The cloud's own

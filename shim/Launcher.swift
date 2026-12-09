@@ -6,6 +6,7 @@
 // The two questions (Restore defaults, game data doesn't match) are drawn by this screen itself, so A / B / Y answer them.
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import GameController
 
 private let cyberYellow = Color(red: 0.99, green: 0.93, blue: 0.04)
@@ -75,7 +76,7 @@ final class MSPadPoller {
 /// what the controller can stand on, in the order it is on the screen
 private enum LFocus: Hashable {
     case mods, resolution, overlay, smoothPacing, gameThread, lowLatency, frameGen, memoryHeadroom, phoneRumble, vibration, triggers, kbm
-    case lookMode, touchHaptics, silentSound, mixAudio, sensitivity, mouseSpeed, restore, cloudStore, cloudAction, signOut, importSaves
+    case lookMode, touchHaptics, silentSound, mixAudio, sensitivity, mouseSpeed, restore, cloudStore, cloudAction, signOut, importSaves, shortSavePath
     case play, update
 }
 
@@ -129,10 +130,9 @@ private final class LauncherModel: ObservableObject {
         case .failure(let e): importStatus = e.localizedDescription
         case .success(let urls):
             do {
-                let n = try GameCloud.importSaves(from: urls)
-                importStatus = n == 0 ? "No saves found there. Pick a save folder (like ManualSave-3) or the folder that holds them."
-                                      : "Imported \(n) save\(n == 1 ? "" : "s"). Load them from Load Game in the game."
-                if n > 0, cloudOn { sync() }
+                let r = try GameCloud.importSaves(from: urls)
+                importStatus = r.message
+                if r.imported > 0, cloudOn { sync() }
             } catch {
                 importStatus = "Import failed: \(error.localizedDescription)"
                 GameCloud.log("import saves failed: \(error.localizedDescription)")
@@ -172,6 +172,7 @@ private final class LauncherModel: ObservableObject {
     func start(haptic: Bool) {
         starting = true
         stopPad()                                              // from here on the controller is the game's
+        GameCloud.auditLocalSaves()                            // "save audit:" lines: what the Load Game list should show
         GameCloud.startWatching()
         ModStore.notePlay(gameRoot: MSSwiftLauncher.gameRoot)  // for the Mods screen's "since the last Play"
         if haptic { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
@@ -192,8 +193,10 @@ private final class LauncherModel: ObservableObject {
         var r: [LFocus] = [.mods, .resolution, .overlay, .smoothPacing, .gameThread, .lowLatency, .frameGen, .memoryHeadroom, .phoneRumble,
                            .vibration, .triggers, .kbm, .lookMode, .touchHaptics, .silentSound, .mixAudio, .sensitivity, .mouseSpeed, .restore, .cloudStore, .cloudAction]
         if cloudOn && !syncing { r.append(.signOut) }
-        return r + [.importSaves, .play, .update]
+        return r + [.importSaves] + (Self.inLiveContainer ? [.shortSavePath] : []) + [.play, .update]
     }
+    /// running inside LiveContainer (shim/SavePathPolicy.h): only then the "short save path" switch is shown
+    static let inLiveContainer = MSSavePathPreview(0) != 0
     func startPad() {
         guard !starting else { return }
         // the Mods screen and the update screen read the controller themselves; the Files picker is the system's
@@ -301,12 +304,24 @@ private struct LauncherView: View {
     @AppStorage("CyPortPhoneRumble") private var phoneRumble = true
     /// read by the shim (MSHeadroomOn): the game is told 6 GB of RAM and at most 5 GB for the GPU (long sessions on 12 GB phones)
     @AppStorage("CyPortMemoryHeadroom") private var memoryHeadroom = false
+    /// read by the shim (MSPrepareShortSaveHome): in LiveContainer the game sees a shorter home folder (a link to the same
+    /// folder), because with LiveContainer's long path the Load Game list stays empty
+    @AppStorage("CyPortLiveContainerSaveFix") private var shortSavePath = true
+    @State private var savePathState: Int32 = -1
+    private var savePathNote: String {
+        switch savePathState {
+        case 2: return "On: the game sees a shorter path to the same saves folder, so Load Game lists your saves inside LiveContainer."
+        case 3: return "Can't be used with this LiveContainer layout - the normal path is used (see macshim.log)."
+        default: return "Off: the game uses LiveContainer's long path. Load Game may stay empty."
+        }
+    }
 
     private func on(_ f: LFocus) -> Bool { model.padConnected && model.focus == f }
     /// the controller on the rows whose values are stored here
     private func padAct(_ f: LFocus, _ k: MSPadKey, _ rep: Bool) {
         func flip(_ b: Binding<Bool>) { if k == .a { b.wrappedValue.toggle() } else { b.wrappedValue = k == .right } }
         switch f {
+        case .shortSavePath: flip($shortSavePath)
         case .smoothPacing: flip($smoothPacing)
         case .gameThread: flip($gameThread)
         case .lowLatency: flip($lowLatency)
@@ -341,7 +356,7 @@ private struct LauncherView: View {
         smoothPacing = true; gameThread = true; lowLatency = false; appleFrameGen = false
         vibration = true; adaptiveTriggers = true; kbmWithController = false; phoneRumble = true; memoryHeadroom = UserDefaults.standard.bool(forKey: "CyPortHeadroomAuto")
         lookMode = 2; touchHaptics = true; lookSensitivity = 1.5; mouseSpeed = 1
-        silentModeSound = true; mixAudio = false
+        silentModeSound = true; mixAudio = false; shortSavePath = true
         let d = UserDefaults.standard
         for k in d.dictionaryRepresentation().keys where k.hasPrefix("CyPortTouchLayout-") { d.removeObject(forKey: k) }
         d.set(true, forKey: "CyPortResetGameGraphics")     // the shim resets the game's graphics settings at Play
@@ -640,7 +655,7 @@ private struct LauncherView: View {
                             .frame(width: 300).id(LFocus.signOut)
                         }
                         HStack(alignment: .top) {
-                            Text(model.importStatus ?? "Have saves from a Mac or PC? Copy the save folders to Files, then import them.")
+                            Text(model.importStatus ?? "Have saves from a Mac or PC? Copy the save folders (or a ZIP of them) to Files, then import them.")
                                 .font(.caption2).foregroundStyle(.white.opacity(0.45))
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer()
@@ -649,6 +664,9 @@ private struct LauncherView: View {
                                 .padFocus(on(.importSaves), radius: 6, dx: 1, dy: 4)
                         }
                         .frame(width: 300).id(LFocus.importSaves)
+                        if LauncherModel.inLiveContainer {
+                            switchRow(.shortSavePath, "Short save path", icon: "folder", isOn: $shortSavePath, note: savePathNote)
+                        }
                     }
 
     }
@@ -764,11 +782,13 @@ private struct LauncherView: View {
         }
         .preferredColorScheme(.dark)
         .onAppear {
+            if LauncherModel.inLiveContainer { savePathState = MSSavePathPreview(shortSavePath ? 1 : 0) }
             model.sync(); model.checkData()
             model.act = { f, k, rep in padAct(f, k, rep) }
             model.restore = { restoreDefaults() }
             model.startPad()
         }
+        .onChange(of: shortSavePath) { on in savePathState = MSSavePathPreview(on ? 1 : 0) }
         .onChange(of: appleFrameGen) { on in
             // frame generation on: smooth pacing would see the made-up frames and drop to 30 - off once, can be turned on again
             guard on, smoothPacing else { return }
@@ -779,7 +799,7 @@ private struct LauncherView: View {
             let r = model.gameRoot ?? URL(fileURLWithPath: NSTemporaryDirectory())
             StoreView(model: StoreModel(downloadRoot: r, internalRoot: r, bookmarkKey: "", updateRoot: r))
         }
-        .fileImporter(isPresented: $model.importing, allowedContentTypes: [.folder], allowsMultipleSelection: true) { model.importSaves($0) }
+        .fileImporter(isPresented: $model.importing, allowedContentTypes: [.folder, .zip], allowsMultipleSelection: true) { model.importSaves($0) }
         .sheet(isPresented: $model.signingIn) {
             LoginSheet(store: model.source.store) { model.signedInNow() }
         }
@@ -793,6 +813,7 @@ private final class LauncherHostingController: UIHostingController<LauncherView>
     override var prefersHomeIndicatorAutoHidden: Bool { true }
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { MacShimAllowUpright() != 0 ? .allButUpsideDown : .landscape }
 }
+@_silgen_name("MSSavePathPreview") private func MSSavePathPreview(_ enabled: Int32) -> Int32   // shim/MacShim.m: 0 standalone, 1 off, 2 ready, 3 can't
 @_silgen_name("MacShimAllowUpright") private func MacShimAllowUpright() -> Int32   // shim/MacShim.m: an iPhone Duo
 
 @objc(MSSwiftLauncher) public final class MSSwiftLauncher: NSObject {
