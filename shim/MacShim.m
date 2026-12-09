@@ -6886,11 +6886,16 @@ static void MSShaderSave(const char *why) {
         unsigned long long sz = [[NSFileManager.defaultManager attributesOfItemAtPath:g_scURL.path error:nil] fileSize];
         static int said; if (said++ < 40 || !ok) MSLogf(@"shader cache: saved (%s) %@ - %.1f MB, %d pipelines added this run, %.0f ms", why,
                                                        ok ? @"ok" : (e.localizedDescription ?: @"failed"), sz / 1048576.0, (int)g_scAdded, (CACurrentMediaTime() - t0) * 1000);
-        if (!ok) g_scDirty = YES;
+        /* a failed pack stays failed (log 1209: Metal's packer, then the next serialize never returned and the queue stood
+           still): keep the last good file, stop adding for this run */
+        if (!ok) { g_scFull = YES; MSLogf(@"shader cache: not saving again this run - the file from the last good save stays"); }
     }});
 }
 static void MSShaderRecord(id d, BOOL compute) {
     if (g_scFull) return;
+    /* no fragment stage (depth-only / shadow passes): such a pipeline packs into the archive but makes every later
+       serialize fail ("expecting 'fragment' stage in pipeline no. N", log 1209) - Metal's own cache still has them */
+    if (!compute && (![d fragmentFunction] || ![d isRasterizationEnabled])) return;
     static int cap = -1; if (cap < 0) cap = (int)MSCfgD(@"ShaderCacheMax", 4000);
     size_t left = g_memAvail;
     if (g_scPending > 48 || MSIsHot() || (left && left < ((size_t)900 << 20))) { g_scSkipped++; return; }
