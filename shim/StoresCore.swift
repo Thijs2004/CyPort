@@ -385,7 +385,7 @@ final class Downloader: @unchecked Sendable {
             uses[part.chunk] -= 1
             if uses[part.chunk] > 0 { cache[part.chunk] = data } else { cache[part.chunk] = nil }
             guard part.offset + part.length <= data.count else { throw StoreError("a downloaded chunk is shorter than the manifest says") }
-            do { try current!.write(contentsOf: data.subdata(in: part.offset..<(part.offset + part.length))) }
+            do { try autoreleasepool { try current!.write(contentsOf: data.subdata(in: part.offset..<(part.offset + part.length))) } }   // freed per chunk (see matches)
             catch { throw StoreError("Writing \(f.path) failed: \(error.localizedDescription). Is the storage full?") }
             done += Int64(part.length)
             setLive(done, f.path)
@@ -1479,9 +1479,15 @@ enum GameData {
     static func matches(_ root: URL, _ p: String, checks: [DLCheck]) -> Bool {
         guard !checks.isEmpty, let h = try? FileHandle(forReadingFrom: fileURL(root, p)) else { return false }
         defer { try? h.close() }
+        // each chunk in its own autorelease pool: FileHandle's reads are autoreleased, and on a task thread nothing
+        // drains them until the whole file is done - a 4 GB archive (3 checked at once) got the app killed by iOS
+        // for memory during "Checking the game files" (log 1209-upd: 1 -> 4.9 GB, then gone)
         for c in checks.sorted(by: { $0.offset < $1.offset }) {
-            guard (try? h.seek(toOffset: UInt64(c.offset))) != nil, let d = try? h.read(upToCount: c.size), d.count == c.size,
-                  (c.sha1 ? Hash.sha1(d) : Hash.md5(d)).hex == c.hash.lowercased() else { return false }
+            let ok: Bool = autoreleasepool {
+                guard (try? h.seek(toOffset: UInt64(c.offset))) != nil, let d = try? h.read(upToCount: c.size), d.count == c.size else { return false }
+                return (c.sha1 ? Hash.sha1(d) : Hash.md5(d)).hex == c.hash.lowercased()
+            }
+            if !ok { return false }
         }
         return true
     }
