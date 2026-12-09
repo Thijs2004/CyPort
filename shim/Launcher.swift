@@ -75,7 +75,7 @@ final class MSPadPoller {
 
 /// what the controller can stand on, in the order it is on the screen
 private enum LFocus: Hashable {
-    case mods, resolution, overlay, smoothPacing, gameThread, lowLatency, frameGen, memoryHeadroom, graphicsTrim, phoneRumble, vibration, triggers, kbm
+    case mods, resolution, overlay, smoothPacing, gameThread, lowLatency, frameGen, memoryHeadroom, graphicsTrim, fewerCars, lighterTextures, phoneRumble, vibration, triggers, kbm
     case lookMode, touchHaptics, silentSound, mixAudio, sensitivity, mouseSpeed, restore, cloudStore, cloudAction, signOut, importSaves, shortSavePath
     case play, update
 }
@@ -201,7 +201,7 @@ private final class LauncherModel: ObservableObject {
     private let pad = MSPadPoller()
 
     var rows: [LFocus] {
-        var r: [LFocus] = [.mods, .resolution, .overlay, .smoothPacing, .gameThread, .lowLatency, .frameGen, .memoryHeadroom, .graphicsTrim, .phoneRumble,
+        var r: [LFocus] = [.mods, .resolution, .overlay, .smoothPacing, .gameThread, .lowLatency, .frameGen, .memoryHeadroom, .graphicsTrim, .fewerCars, .lighterTextures, .phoneRumble,
                            .vibration, .triggers, .kbm, .lookMode, .touchHaptics, .silentSound, .mixAudio, .sensitivity, .mouseSpeed, .restore, .cloudStore, .cloudAction]
         if cloudOn && !syncing { r.append(.signOut) }
         return r + [.importSaves] + (Self.inLiveContainer ? [.shortSavePath] : []) + [.play, .update]
@@ -318,6 +318,9 @@ private struct LauncherView: View {
     /// read by the shim (MSWriteStreamingIni): 0 the game's own effects, 1 Lighter, 2 Potato - effects the game's menu
     /// can't turn off, switched off in engine/config/platform/mac/user.ini at Play
     @AppStorage("CyPortGraphicsTrim") private var graphicsTrim = 0
+    /// read by the shim (user.ini at Play): parked cars on 30 % of spots instead of 80 %; textures at screen sharpness
+    @AppStorage("CyPortFewerCars") private var fewerCars = false
+    @AppStorage("CyPortLighterTextures") private var lighterTextures = false
     /// read by the shim (MSPrepareShortSaveHome): in LiveContainer the game sees a shorter home folder (a link to the same
     /// folder), because with LiveContainer's long path the Load Game list stays empty
     @AppStorage("CyPortLiveContainerSaveFix") private var shortSavePath = true
@@ -341,6 +344,8 @@ private struct LauncherView: View {
         case .lowLatency: flip($lowLatency)
         case .frameGen: flip($appleFrameGen)
         case .memoryHeadroom: flip($memoryHeadroom)
+        case .fewerCars: flip($fewerCars)
+        case .lighterTextures: flip($lighterTextures)
         case .graphicsTrim: graphicsTrim = k == .a ? (graphicsTrim + 1) % 3 : max(0, min(2, graphicsTrim + (k == .right ? 1 : -1)))
         case .phoneRumble: flip($phoneRumble)
         case .vibration: flip($vibration)
@@ -369,7 +374,7 @@ private struct LauncherView: View {
         if let i = model.notes.firstIndex(of: "recommended") { model.resolution = i }
         model.overlay = 1
         smoothPacing = true; gameThread = true; lowLatency = false; appleFrameGen = false
-        vibration = true; adaptiveTriggers = true; kbmWithController = false; phoneRumble = true; memoryHeadroom = UserDefaults.standard.bool(forKey: "CyPortHeadroomAuto"); graphicsTrim = 0
+        vibration = true; adaptiveTriggers = true; kbmWithController = false; phoneRumble = true; memoryHeadroom = UserDefaults.standard.bool(forKey: "CyPortHeadroomAuto"); graphicsTrim = 0; fewerCars = false; lighterTextures = false
         lookMode = 2; touchHaptics = true; lookSensitivity = 1.5; mouseSpeed = 1
         silentModeSound = true; mixAudio = false; shortSavePath = true
         let d = UserDefaults.standard
@@ -605,6 +610,10 @@ private struct LauncherView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .id(LFocus.graphicsTrim)
+                    switchRow(.fewerCars, "Fewer parked cars", icon: "car.2", isOn: $fewerCars,
+                              note: fewerCars ? "Cars on 30% of parking spots instead of 80%: less to load and draw while driving. Applies at PLAY." : "Off: as many parked cars as the game puts there.")
+                    switchRow(.lighterTextures, "Lighter textures", icon: "square.grid.3x3", isOn: $lighterTextures,
+                              note: lighterTextures ? "Textures at the sharpness the screen shows, not 2-3 steps sharper: less GPU memory traffic. Slightly softer up close. Applies at PLAY." : "Off: the game's own texture sharpness.")
                     switchRow(.phoneRumble, "Phone vibration", icon: "iphone.radiowaves.left.and.right", isOn: $phoneRumble,
                               note: phoneRumble ? "With touch controls the phone rumbles like a controller would (explosions, gunfire, crashes). Off while a controller is connected." : "Off: the phone doesn't rumble.")
                     switchRow(.vibration, "Controller vibration", icon: "gamecontroller", isOn: $vibration,

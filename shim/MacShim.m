@@ -54,6 +54,8 @@ NSString *const NSEventTrackingRunLoopMode         = @"UITrackingRunLoopMode";
 NSString *const NSImageHintInterpolation           = @"NSImageHintInterpolation";
 id NSApp = nil;
 static void MSStartReadProgress(void);
+static _Atomic BOOL g_memWarnPending;
+static _Atomic size_t g_memAvail;          /* os_proc_available_memory at the last progress tick (0 = not sampled yet) */
 static void MSPrepareShortSaveHome(void);
 static BOOL MSIsLiveContainer(void);
 static _Atomic long long g_noCopyN, g_noCopyBytes, g_bufTexN, g_bufTexBad;
@@ -2222,6 +2224,16 @@ static void MSWriteStreamingIni(void) {
         for (NSString *k in off) [ini appendFormat:@"%@ = false\n", k];
         MSLogf(@"extra performance: %@ - off: %@", trim > 1 ? @"Potato" : @"Lighter", [off componentsJoinedByString:@", "]);
     }
+    /* Start screen "Fewer parked cars" (CyPortFewerCars, plist ParkedCars = share): the game parks a car on 80 % of its
+       parking spots; fewer cars = less to stream in, draw and simulate while driving. Your Crowd Density (the game's
+       menu) still decides pedestrians and traffic. */
+    double parked = MSCfgD(@"ParkedCars", [NSUserDefaults.standardUserDefaults boolForKey:@"CyPortFewerCars"] ? 0.3 : -1);
+    if (parked >= 0) { [ini appendFormat:@"[Crowd]\nBaseParkedCarProbability = %.2f\n", parked]; MSLogf(@"crowd: parked cars on %.0f%% of spots (game: 80%%)", parked * 100); }
+    /* Start screen "Lighter textures" (CyPortLighterTextures, plist MipBias): with MetalFX the game reads textures up to
+       2-3 mip levels sharper than the screen shows (bias log2(render/output) - 1); 0 = mips that fit the screen, less
+       memory traffic per pixel (CyPort-Android: the game's frame reads Editor/MipBias every frame). */
+    double mip = MSCfgD(@"MipBias", [NSUserDefaults.standardUserDefaults boolForKey:@"CyPortLighterTextures"] ? 0 : -99);
+    if (mip > -99) { [ini appendFormat:@"[Editor/MipBias]\nEnableCustomMipBias = true\nForceCustomMipBias = %.2f\n", mip]; MSLogf(@"textures: mip bias %.2f (screen sharpness, no extra sharpening)", mip); }
     if ([old isEqualToString:ini]) return;
     [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     if ([ini writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil]) MSLogf(@"streaming: at most %.1f ms and %ld nodes per frame (user.ini)", ms, nodes);
@@ -4370,7 +4382,11 @@ static void MSSmoothFrame(double tOut) {                 /* render thread, after
             double nowT = CACurrentMediaTime(), gms = fmax(g_gpuFrameMs, g_gpuPrevMs);
             BOOL fresh = g_gpuFrameMs > 0 && nowT - g_gpuFrameAt < 45 && g_gpuFramePace == step && g_gpuPrevMs > 0 && nowT - g_gpuPrevAt < 80 && g_gpuPrevPace == step;
             BOOL skip = gate && (th >= NSProcessInfoThermalStateCritical || (th >= NSProcessInfoThermalStateSerious && (!fresh || gms > 800.0 / higher)));
-            if (skip) {
+            size_t memLeft = g_memAvail;
+            if (!skip && memLeft && memLeft < ((size_t)512 << 20)) {
+                probeAt = tOut + 30;
+                static int sm; if (sm++ < 20) MSLogf(@"smooth pacing: not trying %d FPS - only %.0f MB left before iOS's limit", higher, memLeft / 1048576.0);
+            } else if (skip) {
                 probeAt = tOut + 30;
                 static int ss; if (ss++ < 20) MSLogf(@"smooth pacing: not trying %d FPS - phone is %s, %@", higher, th >= NSProcessInfoThermalStateCritical ? "critical" : "hot",
                                                      fresh ? [NSString stringWithFormat:@"GPU needs %.1f ms per frame (%d FPS allows %.1f)", gms, higher, 800.0 / higher] : @"no two fresh GPU samples at this rate yet");
@@ -6408,11 +6424,13 @@ static void MSStartReadProgress(void) {
                threads); in long sessions it ran every 3 s for minutes and freed 0 MB every time. Wait longer after
                each try that gets (almost) nothing: 3 s, 6, 12 ... up to 60 s; a try that frees 16 MB+ resets it. */
             static double lastRelief, reliefGap = 3; static int reliefN;
-            if (avail && avail < ((size_t)640 << 20) && now - lastRelief > reliefGap) {
+            g_memAvail = avail;
+            BOOL warned = atomic_exchange(&g_memWarnPending, NO);
+            if ((warned || (avail && avail < ((size_t)640 << 20))) && now - lastRelief > reliefGap) {
                 lastRelief = now; double r0 = CACurrentMediaTime(); size_t got = malloc_zone_pressure_relief(NULL, 0); double took = CACurrentMediaTime() - r0;
                 reliefGap = got >= ((size_t)16 << 20) ? 3 : fmin(reliefGap * 2, 60);
-                if (reliefN++ < 20) MSLogf(@"memory: only %.0f MB left before iOS's limit (footprint %.0f MB) - released %.0f MB of free malloc pages in %.1f ms, next try in %.0f s",
-                                           avail / 1048576.0, mem, got / 1048576.0, took * 1000, reliefGap);
+                if (reliefN++ < 20) MSLogf(@"memory: %@%.0f MB left before iOS's limit (footprint %.0f MB) - released %.0f MB of free malloc pages in %.1f ms, next try in %.0f s",
+                                           warned ? @"iOS warning, " : @"only ", avail / 1048576.0, mem, got / 1048576.0, took * 1000, reliefGap);
             }
             if (tick % 2 == 1) { fps = (fr - frLast) / (now - frT); frLast = fr; frT = now; }
             if (tick % 10 == 9) {
@@ -7412,9 +7430,12 @@ __attribute__((constructor)) static void MSInit(void) {
         MSMainAsync(^{
             MSHookControllerEffects();
             [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
-                static int k; size_t got = malloc_zone_pressure_relief(NULL, 0);
-                if (k++ < 20) MSLogf(@"memory warning from iOS (footprint %.0f MB, %.0f MB left) - released %.0f MB of free malloc pages",
-                                     MSFootprintMB(), os_proc_available_memory() / 1048576.0, got / 1048576.0);
+                /* the relief itself runs on the progress worker (MSStartReadProgress): malloc_zone_pressure_relief locks
+                   malloc's zones while it walks them, and on the main thread that stalled UIKit and the frame (idea from
+                   flyingsquirrel0419's fork); warnings come in bursts, the worker relieves once */
+                g_memWarnPending = YES;
+                static int k; if (k++ < 20) MSLogf(@"memory warning from iOS (footprint %.0f MB, %.0f MB left) - relief on the worker",
+                                                   MSFootprintMB(), os_proc_available_memory() / 1048576.0);
             }];
             if (GCKeyboard.coalescedKeyboard) MSAttachKeyboard(GCKeyboard.coalescedKeyboard);
             [NSNotificationCenter.defaultCenter addObserverForName:GCKeyboardDidConnectNotification object:nil queue:nil usingBlock:^(NSNotification *n) { MSAttachKeyboard(n.object); }];
