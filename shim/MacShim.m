@@ -55,6 +55,7 @@ NSString *const NSImageHintInterpolation           = @"NSImageHintInterpolation"
 id NSApp = nil;
 static void MSStartReadProgress(void);
 static _Atomic BOOL g_memWarnPending;
+static NSString *MSShaderCacheReport(void);
 static _Atomic size_t g_memAvail;          /* os_proc_available_memory at the last progress tick (0 = not sampled yet) */
 static void MSPrepareShortSaveHome(void);
 static BOOL MSIsLiveContainer(void);
@@ -6444,7 +6445,7 @@ static void MSStartReadProgress(void) {
                 if (tick % 60 == 59 && fr > 60) MSLogf(@"threads (CPU over the last 30 s): %@", MSThreadCPUReport());
                 if (tick % 60 == 59 && fr > 60) { NSString *rs = MSRenderWidthReport(); if (rs) MSLogf(@"%@", rs); }
                 if (tick % 60 == 59 && fr > 60) { NSString *sp = MSSpinReport(30); if (sp) MSLogf(@"%@", sp); }
-                if (tick % 60 == 59 && fr > 60) { NSString *ps = MSPSOReport(); if (ps) MSLogf(@"%@", ps); }
+                if (tick % 60 == 59 && fr > 60) { NSString *ps = MSPSOReport(); if (ps) MSLogf(@"%@", ps); NSString *sc = MSShaderCacheReport(); if (sc) MSLogf(@"%@", sc); }
                 if (g_gcmCount) { static long long lm, lh; static long long lc; MSLogf(@"mouse: %lld motion events, %lld clicks, %lld pointer positions in the last 5 s (%s), reports every %.1f ms", g_gcmMoves - lm, g_gcmClicks - lc, g_gcmHovers - lh, g_pointerLocked ? "gameplay" : "menu", g_gcmGap * 1000); lm = g_gcmMoves; lh = g_gcmHovers; lc = g_gcmClicks; }
                 if (tick % 120 == 99 && fr > 1500) { NSString *ws = MSSampleWorkers(); if (ws) MSLogf(@"worker samples: %@", ws); }
                 if (diag && tick % 20 == 19) MSLogf(@"pools:%@", MSPoolUsage());
@@ -6828,13 +6829,111 @@ static NSString *MSPSOReport(void) {
 typedef id (*MSPSO2Fn)(id, SEL, id, NSError **) NS_RETURNS_RETAINED;
 typedef id (*MSPSO4Fn)(id, SEL, id, NSUInteger, void *, NSError **) NS_RETURNS_RETAINED;
 static IMP g_oPSO[5]; static __thread int t_psoDepth;   /* one variant may call another: time the outer call only */
+/* ---------------------------------------------------------------- CyPort's shader cache (ShaderCache = NO: off)
+ * Shader hitches in the city are pipelines compiled when first used: most requests are Metal cache hits (<1 ms), but
+ * a real compile took up to 590 ms on the engine's worker threads (logs 1120-1126). Metal's own cache starts empty
+ * after an app reinstall, so every new build brought them all back. CyPort keeps its own binary archive per game
+ * program and iOS version (Library/Caches/CyPortShaders): every render / compute pipeline the game asks for gets the
+ * archive in its descriptor (a hit there skips the compile), and one that needed a real compile (>4 ms) is added to
+ * the archive afterwards, on a background queue - capped (ShaderCacheMax, default 4000 per run), never while the phone
+ * is hot or under 900 MB from iOS's memory limit. Saved every 30 s while it grows and when the app leaves. */
+static id g_scArchive; static dispatch_queue_t g_scQ; static NSURL *g_scURL;
+static _Atomic int g_scAdded, g_scPending, g_scFailed, g_scSkipped; static _Atomic BOOL g_scDirty, g_scFull; static int g_scStart;
+static void MSShaderSave(const char *why);
+static id MSShaderArchive(id dev) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (MSCfgD(@"ShaderCache", 1) == 0) { MSLogf(@"shader cache: off (ShaderCache = NO)"); return; }
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSURL *dir = [[fm URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject URLByAppendingPathComponent:@"CyPortShaders" isDirectory:YES];
+        [fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *md5 = g_gameDir ? [NSDictionary dictionaryWithContentsOfFile:[g_gameDir stringByAppendingPathComponent:@"game.plist"]][@"CyPortGameExe"] : nil;
+        if (!md5) md5 = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CyPortGameExe"] ?: @"game";
+        NSString *gpu = [[[dev name] componentsSeparatedByCharactersInSet:NSCharacterSet.alphanumericCharacterSet.invertedSet] componentsJoinedByString:@""];
+        NSString *name = [NSString stringWithFormat:@"%@-ios%@-%@.metalarchive", md5, UIDevice.currentDevice.systemVersion, gpu];
+        g_scURL = [dir URLByAppendingPathComponent:name];
+        for (NSURL *u in [fm contentsOfDirectoryAtURL:dir includingPropertiesForKeys:nil options:0 error:nil])   /* other game program / iOS: stale */
+            if ([u.pathExtension isEqualToString:@"metalarchive"] && [u.lastPathComponent hasPrefix:md5] && ![u.lastPathComponent isEqualToString:name]) [fm removeItemAtURL:u error:nil];
+        BOOL have = [fm fileExistsAtPath:g_scURL.path];
+        unsigned long long bytes = have ? [[fm attributesOfItemAtPath:g_scURL.path error:nil] fileSize] : 0;
+        MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new]; if (have) ad.url = g_scURL;
+        SEL sel = @selector(newBinaryArchiveWithDescriptor:error:); NSError *e = nil;
+        id a = g_oNewArchive ? ((id (*)(id, SEL, id, NSError **))g_oNewArchive)(dev, sel, ad, &e) : ((id (*)(id, SEL, id, NSError **))objc_msgSend)(dev, sel, ad, &e);
+        if (!a && have) {                                                   /* unreadable (iOS update, cut-off save): start over */
+            MSLogf(@"shader cache: %@ could not be opened (%@) - starting a new one", name, e.localizedDescription ?: @"?");
+            [fm removeItemAtURL:g_scURL error:nil]; ad.url = nil; e = nil; have = NO; bytes = 0;
+            a = g_oNewArchive ? ((id (*)(id, SEL, id, NSError **))g_oNewArchive)(dev, sel, ad, &e) : ((id (*)(id, SEL, id, NSError **))objc_msgSend)(dev, sel, ad, &e);
+        }
+        if (!a) { MSLogf(@"shader cache: Metal refused a binary archive (%@) - off", e.localizedDescription ?: @"?"); return; }
+        g_scArchive = a;
+        g_scQ = dispatch_queue_create("cyport.shadercache", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0));
+        MSLogf(@"shader cache: %@ (%.1f MB)", have ? @"loaded from the last runs" : @"new, fills while you play", bytes / 1048576.0);
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil
+                                                    usingBlock:^(NSNotification *n) { MSShaderSave("app left"); }];
+    });
+    return g_scArchive;
+}
+static void MSShaderSave(const char *why) {
+    if (!g_scArchive || !g_scDirty) return;
+    dispatch_async(g_scQ, ^{ @autoreleasepool {
+        if (!atomic_exchange(&g_scDirty, NO)) return;
+        NSURL *tmp = [g_scURL URLByAppendingPathExtension:@"part"]; NSError *e = nil; double t0 = CACurrentMediaTime();
+        [NSFileManager.defaultManager removeItemAtURL:tmp error:nil];
+        SEL sel = @selector(serializeToURL:error:);
+        BOOL ok = g_oSerialize ? ((BOOL (*)(id, SEL, NSURL *, NSError **))g_oSerialize)(g_scArchive, sel, tmp, &e) : ((BOOL (*)(id, SEL, NSURL *, NSError **))objc_msgSend)(g_scArchive, sel, tmp, &e);
+        if (ok) ok = [NSFileManager.defaultManager replaceItemAtURL:g_scURL withItemAtURL:tmp backupItemName:nil options:0 resultingItemURL:nil error:&e]
+                     || [NSFileManager.defaultManager moveItemAtURL:tmp toURL:g_scURL error:&e];
+        unsigned long long sz = [[NSFileManager.defaultManager attributesOfItemAtPath:g_scURL.path error:nil] fileSize];
+        static int said; if (said++ < 40 || !ok) MSLogf(@"shader cache: saved (%s) %@ - %.1f MB, %d pipelines added this run, %.0f ms", why,
+                                                       ok ? @"ok" : (e.localizedDescription ?: @"failed"), sz / 1048576.0, (int)g_scAdded, (CACurrentMediaTime() - t0) * 1000);
+        if (!ok) g_scDirty = YES;
+    }});
+}
+static void MSShaderRecord(id d, BOOL compute) {
+    if (g_scFull) return;
+    static int cap = -1; if (cap < 0) cap = (int)MSCfgD(@"ShaderCacheMax", 4000);
+    size_t left = g_memAvail;
+    if (g_scPending > 48 || MSIsHot() || (left && left < ((size_t)900 << 20))) { g_scSkipped++; return; }
+    if (g_scAdded + g_scPending >= cap) { g_scFull = YES; MSLogf(@"shader cache: %d pipelines added this run - full for now (ShaderCacheMax)", cap); return; }
+    id copy = [d copy]; g_scPending++;
+    dispatch_async(g_scQ, ^{ @autoreleasepool {
+        NSError *e = nil;
+        BOOL ok = compute ? [g_scArchive addComputePipelineFunctionsWithDescriptor:copy error:&e] : [g_scArchive addRenderPipelineFunctionsWithDescriptor:copy error:&e];
+        g_scPending--;
+        if (ok) { g_scAdded++; g_scDirty = YES; }
+        else { static int k; if (g_scFailed++, k++ < 10) MSLogf(@"shader cache: could not add a %s pipeline: %@", compute ? "compute" : "render", e.localizedDescription ?: @"?"); }
+    }});
+}
+static NSString *MSShaderCacheReport(void) {
+    if (!g_scArchive) return nil;
+    int added = g_scAdded, d = added - g_scStart; g_scStart = added;
+    MSShaderSave("30 s");
+    return [NSString stringWithFormat:@"shader cache: +%d compiled pipelines stored in the last 30 s (%d this run, %d skipped while hot / low on memory, %d failed)", d, added, (int)g_scSkipped, (int)g_scFailed];
+}
+/* the descriptor with CyPort's archive in it (a copy: the game may reuse its own); nil = use the game's as is */
+static id MSPSOWithArchive(id self, id d) {
+    id a = MSShaderArchive(self);
+    if (!a || !d || [[d binaryArchives] count]) return nil;
+    id c = [d copy]; [c setBinaryArchives:@[a]]; return c;
+}
+#define MS_PSO_DESC(i, COMPUTE, CALL) \
+    double t0 = CACurrentMediaTime(); BOOL outer = !t_psoDepth++; id dd = outer ? MSPSOWithArchive(self, d) : nil; id use = dd ?: d; \
+    id r = CALL; \
+    if (!--t_psoDepth) { double ms = (CACurrentMediaTime() - t0) * 1000; MSPSONote(t0); if (r && dd && ms > 4) MSShaderRecord(dd, COMPUTE); } \
+    return r;
+static id ms_pso0(id self, SEL c, id d, NSError **e) NS_RETURNS_RETAINED;
+static id ms_pso0(id self, SEL c, id d, NSError **e) { MS_PSO_DESC(0, NO, ((MSPSO2Fn)g_oPSO[0])(self, c, use, e)) }
+static id ms_pso1(id self, SEL c, id d, NSUInteger o, void *rf, NSError **e) NS_RETURNS_RETAINED;
+static id ms_pso1(id self, SEL c, id d, NSUInteger o, void *rf, NSError **e) { MS_PSO_DESC(1, NO, ((MSPSO4Fn)g_oPSO[1])(self, c, use, o, rf, e)) }
+static id ms_pso4(id self, SEL c, id d, NSUInteger o, void *rf, NSError **e) NS_RETURNS_RETAINED;
+static id ms_pso4(id self, SEL c, id d, NSUInteger o, void *rf, NSError **e) { MS_PSO_DESC(4, YES, ((MSPSO4Fn)g_oPSO[4])(self, c, use, o, rf, e)) }
 #define MS_PSO2(i) static id ms_pso##i(id self, SEL c, id d, NSError **e) NS_RETURNS_RETAINED; \
     static id ms_pso##i(id self, SEL c, id d, NSError **e) { double t0 = CACurrentMediaTime(); t_psoDepth++; id r = ((MSPSO2Fn)g_oPSO[i])(self, c, d, e); if (!--t_psoDepth) MSPSONote(t0); return r; }
 #define MS_PSO4(i) static id ms_pso##i(id self, SEL c, id d, NSUInteger o, void *rf, NSError **e) NS_RETURNS_RETAINED; \
     static id ms_pso##i(id self, SEL c, id d, NSUInteger o, void *rf, NSError **e) { double t0 = CACurrentMediaTime(); t_psoDepth++; id r = ((MSPSO4Fn)g_oPSO[i])(self, c, d, o, rf, e); if (!--t_psoDepth) MSPSONote(t0); return r; }
-MS_PSO2(0) MS_PSO4(1) MS_PSO2(2) MS_PSO4(3) MS_PSO4(4)
+MS_PSO2(2) MS_PSO4(3)
 static void MSHookPipelineTiming(Class D) {
-    if (MSCfgD(@"PipelineLog", 1) == 0) return;
+    if (MSCfgD(@"PipelineLog", 1) == 0 && MSCfgD(@"ShaderCache", 1) == 0) return;      /* the shader cache lives in these hooks too */
     const char *sels[5] = { "newRenderPipelineStateWithDescriptor:error:", "newRenderPipelineStateWithDescriptor:options:reflection:error:",
                             "newComputePipelineStateWithFunction:error:", "newComputePipelineStateWithFunction:options:reflection:error:",
                             "newComputePipelineStateWithDescriptor:options:reflection:error:" };
