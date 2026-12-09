@@ -164,7 +164,14 @@ while loading. If it is killed with no crash log, the memory limit is still the 
   (EasySMX, 8BitDo, generic "HID" / MFi) are shown to the game as an Xbox controller, since it only knows those three kinds.
   A controller that is already connected when the game starts works right away, and a Bluetooth pad that drops out for a
   second doesn't bring the on-screen pad back.
-- **Keyboard / mouse / trackpad** (iPad, or iPhone with a USB-C/Bluetooth keyboard): work as on a Mac.
+- **Keyboard / mouse / trackpad** (USB-C or Bluetooth): work as on a Mac – camera, menu cursor, left / middle / right click,
+  wheel (one weapon step per notch). *Mouse speed* on the start screen sets the mouse alone; the game's own mouse sensitivity
+  applies on top. A mouse hides the touch controls once it's moved. ISO (European) and Japanese keyboard keys work; Cmd+Q
+  doesn't quit the game. Keys and buttons held when you leave the app (notification, Control Centre) are let go.
+  - **iPhone:** iOS only passes a mouse to apps while **AssistiveTouch** is on (Settings › Accessibility › Touch ›
+    AssistiveTouch) – CyPort shows a hint if it's off. To keep AssistiveTouch's own pointer out of the way, set its
+    *Pointer Style › Auto-Hide*. Motion arrives in bursts through AssistiveTouch; CyPort smooths it just enough.
+  - **iPad:** play full screen (not in Stage Manager / Split View) so the game can capture the pointer.
 - Game Mode turns on automatically (lower controller latency, priority CPU/GPU).
 - Going to the Home Screen freezes the game (no sound, no CPU use); opening the app again continues, if iOS kept it in memory.
 
@@ -188,6 +195,10 @@ while loading. If it is killed with no crash log, the memory limit is still the 
 | `LookMode` = `mouse` | swipe-look as mouse motion instead of right stick |
 | `TouchControls` = NO / `VirtualController` = NO | no on-screen controls / keyboard-only pad |
 | `ShowStatus` = NO | no loading / FPS overlay at all |
+| `MouseSpeed` (number, default 1) | multiplies the start screen's *Mouse speed* |
+| `MouseSmoothMs` (number) | fixed mouse smoothing in ms (0 = off); by default it follows how often the mouse reports |
+| `ScrollNotch` (default 1) / `ScrollNotchPoints` (default 25) | scrolling per game step for a mouse wheel / an iPad trackpad |
+| `CmdQ` = YES | Cmd+Q quits the game, as on a Mac |
 | `YieldBackoff` = NO, `BackgroundFreeze` = NO, `RestartPopup` = NO | turn individual fixes off |
 | `TVOut` = NO / `TVShape` = NO | keep the game on the phone with a TV connected / keep the phone's shape on the TV |
 | `RealtimeThreads` = YES | keep the Mac's real-time scheduling for engine threads (CyPort runs them as normal threads at the same priority) |

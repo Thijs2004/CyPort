@@ -75,7 +75,7 @@ final class MSPadPoller {
 /// what the controller can stand on, in the order it is on the screen
 private enum LFocus: Hashable {
     case mods, resolution, overlay, smoothPacing, gameThread, lowLatency, frameGen, memoryHeadroom, phoneRumble, vibration, triggers, kbm
-    case lookMode, touchHaptics, silentSound, mixAudio, sensitivity, restore, cloudStore, cloudAction, signOut, importSaves
+    case lookMode, touchHaptics, silentSound, mixAudio, sensitivity, mouseSpeed, restore, cloudStore, cloudAction, signOut, importSaves
     case play, update
 }
 
@@ -190,7 +190,7 @@ private final class LauncherModel: ObservableObject {
 
     var rows: [LFocus] {
         var r: [LFocus] = [.mods, .resolution, .overlay, .smoothPacing, .gameThread, .lowLatency, .frameGen, .memoryHeadroom, .phoneRumble,
-                           .vibration, .triggers, .kbm, .lookMode, .touchHaptics, .silentSound, .mixAudio, .sensitivity, .restore, .cloudStore, .cloudAction]
+                           .vibration, .triggers, .kbm, .lookMode, .touchHaptics, .silentSound, .mixAudio, .sensitivity, .mouseSpeed, .restore, .cloudStore, .cloudAction]
         if cloudOn && !syncing { r.append(.signOut) }
         return r + [.importSaves, .play, .update]
     }
@@ -273,6 +273,8 @@ private struct LauncherView: View {
     @ObservedObject var model: LauncherModel
     /// swipe-to-look speed, read by the shim when the game starts (MSLookSensitivity)
     @AppStorage("CyPortLookSensitivity") private var lookSensitivity = 1.5
+    /// hardware mouse speed (camera and menu cursor), read by the shim when the game starts (MSMouseSpeed)
+    @AppStorage("CyPortMouseSpeed") private var mouseSpeed = 1.0
     /// read by the shim when the game starts (MSLowLatencyOn): 2 drawables + input read once the render thread is ready
     @AppStorage("CyPortLowLatency") private var lowLatency = false
     /* read by the shim at PLAY (g_offMain): the game on its own thread, the main thread free for touches and controllers */
@@ -322,6 +324,10 @@ private struct LauncherView: View {
             guard k != .a else { return }
             let step = (rep ? 0.1 : 0.05) * (k == .right ? 1 : -1)
             lookSensitivity = min(4, max(0.25, ((lookSensitivity + step) * 20).rounded() / 20))
+        case .mouseSpeed:
+            guard k != .a else { return }
+            let step = (rep ? 0.1 : 0.05) * (k == .right ? 1 : -1)
+            mouseSpeed = min(4, max(0.25, ((mouseSpeed + step) * 20).rounded() / 20))
         default: break
         }
     }
@@ -334,7 +340,7 @@ private struct LauncherView: View {
         model.overlay = 1
         smoothPacing = true; gameThread = true; lowLatency = false; appleFrameGen = false
         vibration = true; adaptiveTriggers = true; kbmWithController = false; phoneRumble = true; memoryHeadroom = UserDefaults.standard.bool(forKey: "CyPortHeadroomAuto")
-        lookMode = 2; touchHaptics = true; lookSensitivity = 1.5
+        lookMode = 2; touchHaptics = true; lookSensitivity = 1.5; mouseSpeed = 1
         silentModeSound = true; mixAudio = false
         let d = UserDefaults.standard
         for k in d.dictionaryRepresentation().keys where k.hasPrefix("CyPortTouchLayout-") { d.removeObject(forKey: k) }
@@ -577,6 +583,24 @@ private struct LauncherView: View {
                             .tint(cyberYellow).frame(width: 300)
                     }
                     .padFocus(on(.sensitivity), dx: 1, dy: 5).id(LFocus.sensitivity)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Label("Mouse speed", systemImage: "computermouse")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.7))
+                            Spacer()
+                            Text(String(format: "%.2f×", mouseSpeed)).font(.subheadline.monospacedDigit().weight(.semibold)).foregroundStyle(cyberYellow)
+                        }
+                        .frame(width: 300)
+                        Slider(value: $mouseSpeed, in: 0.25...4, step: 0.05)
+                            .tint(cyberYellow).frame(width: 300)
+                        Text(UIDevice.current.userInterfaceIdiom == .phone
+                             ? "Mouse and keyboard work over USB-C or Bluetooth. On iPhone, the mouse needs AssistiveTouch on (Settings › Accessibility › Touch)."
+                             : "Mouse, trackpad and keyboard work over USB-C or Bluetooth. Play full screen so the game can capture the pointer.")
+                            .font(.caption).foregroundStyle(.white.opacity(0.5)).frame(width: 300, alignment: .leading)
+                    }
+                    .padFocus(on(.mouseSpeed), dx: 1, dy: 5).id(LFocus.mouseSpeed)
                     restoreButton
 
                     VStack(alignment: .leading, spacing: 8) {

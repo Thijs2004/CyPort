@@ -61,6 +61,7 @@ static NSInteger MSPref(NSString *k, NSInteger def);
 static void MSStatusCreate(void);
 static void MSTouchPadCreate(UIWindowScene *sc);
 static void MSTVRoute(void); static void MSTVObserve(void);
+static void MSBanner(NSString *text); static BOOL MSBannerIs(NSString *text); static void MSScrollInput(double y, double notch); static void MSReleaseHeldInput(const char *why);
 static void MSLowLatencyWait(void); static void MSInputReport(void); static void MSPollBegin(void); static void MSFxReport(void); static void MSRumReport(void); static void MSHookControllerEffects(void);
 /* TV out: the phone shows the picture too (TVMirror = NO: phone stays black, saves a little power) */
 @class CAMetalLayer; static CAMetalLayer *g_mirrorLayer; static _Atomic BOOL g_mirrorOn;
@@ -457,7 +458,31 @@ static NSDictionary *MSKeyMap(void) {   /* GCKeyCode (USB HID usage) -> macOS vi
  @((NSInteger)GCKeyCodeKeypad6): @88,
  @((NSInteger)GCKeyCodeKeypad7): @89,
  @((NSInteger)GCKeyCodeKeypad8): @91,
- @((NSInteger)GCKeyCodeKeypad9): @92
+ @((NSInteger)GCKeyCodeKeypad9): @92,
+ /* ISO keyboards (most of Europe): the extra key left of Z, and # next to Enter (a Mac reads that one as \) */
+ @((NSInteger)GCKeyCodeNonUSBackslash): @10,
+ @((NSInteger)GCKeyCodeNonUSPound): @42,
+ @((NSInteger)GCKeyCodeKeypadEqualSign): @81,
+ @((NSInteger)GCKeyCodeKeypadNumLock): @71,
+ @((NSInteger)GCKeyCodeInsert): @114,
+ @((NSInteger)GCKeyCodeApplication): @110,
+ /* PC keys a Mac keyboard names F13-F15 */
+ @((NSInteger)GCKeyCodePrintScreen): @105,
+ @((NSInteger)GCKeyCodeScrollLock): @107,
+ @((NSInteger)GCKeyCodePause): @113,
+ @((NSInteger)GCKeyCodeF13): @105,
+ @((NSInteger)GCKeyCodeF14): @107,
+ @((NSInteger)GCKeyCodeF15): @113,
+ @((NSInteger)GCKeyCodeF16): @106,
+ @((NSInteger)GCKeyCodeF17): @64,
+ @((NSInteger)GCKeyCodeF18): @79,
+ @((NSInteger)GCKeyCodeF19): @80,
+ @((NSInteger)GCKeyCodeF20): @90,
+ /* Japanese keyboards */
+ @((NSInteger)GCKeyCodeInternational1): @94,
+ @((NSInteger)GCKeyCodeInternational3): @93,
+ @((NSInteger)GCKeyCodeLANG1): @104,
+ @((NSInteger)GCKeyCodeLANG2): @102
     }; });
     return m;
 }
@@ -529,6 +554,7 @@ static _Atomic int g_galaxyFailures;
 @end
 static _Atomic int g_gcmCount;                   /* GameController mice that are really in use (see MSAttachMouse) */
 static _Atomic int g_gcmAttached;                /* GameController mice attached at all (AssistiveTouch's virtual one too) */
+static UIPointerInteraction *g_pointerIx;        /* the game view's: asked again (invalidate) when the pointer should show / hide */
 @interface MSRootVC : UIViewController @end
 @implementation MSRootVC
 - (BOOL)prefersStatusBarHidden { return YES; }
@@ -547,6 +573,7 @@ void MacShimSetPointerLocked(int locked) {
         for (id w in [(NSApplication *)NSApp windows]) {
             UIWindow *uw = [w valueForKey:@"uiWindow"]; [uw.rootViewController setNeedsUpdateOfPrefersPointerLocked];
         }
+        [g_pointerIx invalidate];
     });
 }
 
@@ -727,14 +754,18 @@ __attribute__((visibility("default"))) void MSOverlayShowKeyboard(int show) {
     g_hostView = self;
     self.multipleTouchEnabled = YES; self.backgroundColor = UIColor.blackColor; self.opaque = YES;
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [self addInteraction:[[UIPointerInteraction alloc] initWithDelegate:self]];
+    g_pointerIx = [[UIPointerInteraction alloc] initWithDelegate:self]; [self addInteraction:g_pointerIx];
     UIHoverGestureRecognizer *hv = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(msHover:)]; [self addGestureRecognizer:hv];
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(msScroll:)];
     pan.allowedScrollTypesMask = UIScrollTypeMaskAll; pan.allowedTouchTypes = @[]; pan.minimumNumberOfTouches = 0; [self addGestureRecognizer:pan];
     return self;
 }
 - (void)layoutSubviews { [super layoutSubviews]; [self.owner msLayoutFromHost]; MSOverlayAttach(); /* CET overlay */ }
-- (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)i styleForRegion:(UIPointerRegion *)r { return g_cursorHidden ? [UIPointerStyle hiddenPointerStyle] : nil; }
+/* The system pointer (iPad pointer, iPhone AssistiveTouch pointer) is hidden in gameplay and whenever a mouse is in use:
+   the game draws its own cursor in menus. The game never calls [NSCursor hide], so waiting for that left the pointer up
+   for good. A trackpad / mouse that only reaches UIKit (no GCMouse) keeps it in menus - it's the only cursor there. */
+static BOOL MSHideSystemPointer(void) { return g_cursorHidden || g_pointerLocked || g_gcmCount > 0; }
+- (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)i styleForRegion:(UIPointerRegion *)r { return MSHideSystemPointer() ? [UIPointerStyle hiddenPointerStyle] : nil; }
 
 - (NSEvent *)msEvent:(NSUInteger)type at:(CGPoint)p {
     NSEvent *e = [NSEvent new]; e.type = type; e.locationInWindow = MSToCocoa(p, self); e.modifierFlags = g_modFlags;
@@ -758,6 +789,7 @@ static void MSAfter(double s, dispatch_block_t b) {
 }
 - (void)msScrollBy:(CGPoint)d at:(CGPoint)p {        /* finger movement in points: down = content moves down */
     static double speed; if (!speed) speed = MSCfgD(@"ScrollSpeed", 1.5);
+    if (fabs(d.y) < 0.01) return;                    /* the game reads a scroll with no vertical part as a step down */
     NSEvent *e = [self msEvent:MSScroll at:p];
     e.scrollingDeltaX = d.x * speed; e.scrollingDeltaY = d.y * speed; e.deltaX = d.x * speed / 10; e.deltaY = d.y * speed / 10;
     e.hasPreciseScrollingDeltas = NO; MSDispatch(e);
@@ -877,8 +909,10 @@ static void MSLeftPress(int by, BOOL down) {
 - (void)msScroll:(UIPanGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateChanged) return;
     CGPoint tr = [g translationInView:self]; [g setTranslation:CGPointZero inView:self];
-    NSEvent *e = [self msEvent:MSScroll at:[g locationInView:self]]; e.scrollingDeltaX = tr.x; e.scrollingDeltaY = tr.y; e.deltaX = tr.x; e.deltaY = tr.y;
-    e.hasPreciseScrollingDeltas = YES; MSDispatch(e);
+    if (g_gcmCount) return;                          /* the GCMouse wheel handler has it (it came twice) */
+    /* trackpad / wheel through UIKit (iPad): in points - every ScrollNotchPoints (default 25) is one game step */
+    static double notch; if (!notch) { notch = MSCfgD(@"ScrollNotchPoints", 25); if (notch <= 0) notch = 25; }
+    MSScrollInput(tr.y, notch);
 }
 @end
 
@@ -1367,7 +1401,7 @@ static void MSAnnounceEarlyPads(void);
     return YES;
 }
 - (void)applicationDidBecomeActive:(UIApplication *)app { MSLogf(@"app became active"); MSRefreshScreen(); if (NSApp) [(NSApplication *)NSApp msBecomeActive:YES]; }
-- (void)applicationWillResignActive:(UIApplication *)app { [(NSApplication *)NSApp msBecomeActive:NO]; }
+- (void)applicationWillResignActive:(UIApplication *)app { MSReleaseHeldInput("app lost focus"); [(NSApplication *)NSApp msBecomeActive:NO]; }
 - (BOOL)msWaitForScene { return NO; }
 - (void)applicationWillTerminate:(UIApplication *)app {
     /* Swiping the app away while the game runs on its own thread (frozen in the background): the game's
@@ -1381,8 +1415,23 @@ static void MSAnnounceEarlyPads(void);
 @end
 
 /* ---------------------------------------------------------------- keyboard -> NSEvent */
+/* hardware keys the game was told are down (main thread). A key whose release never arrives - the app lost focus
+   (notification, Control Centre, app switcher) or the keyboard went away mid-press - stayed down in the game: V kept
+   running forward on W. MSReleaseHeldInput lets go of them. */
+static uint8_t g_keyHeld[256];
 static void MSKeyEvent(GCKeyCode code, BOOL pressed, NSString *chars, BOOL typed) {
     NSNumber *mk = MSKeyMap()[@((NSInteger)code)]; if (!mk) return; unsigned short mac = mk.unsignedShortValue;
+    if (!typed && (NSInteger)code >= 0 && (NSInteger)code < 256) {
+        if (!pressed && !g_keyHeld[code]) return;               /* already released by MSReleaseHeldInput */
+        g_keyHeld[code] = pressed;
+    }
+    /* Cmd+Q: the game quits itself like on a Mac (engine shutdown, then exit) - on a phone that is a crash-like close
+       with unsaved progress gone. CmdQ = YES lets it through. */
+    if (pressed && mac == 12 && (g_modFlags & MSFlagCmd) && ![MSConfig()[@"CmdQ"] boolValue]) {
+        static int n; if (n++ < 3) MSLogf(@"keyboard: Cmd+Q not sent to the game (it would quit)");
+        if (!typed && (NSInteger)code < 256) g_keyHeld[code] = 0;
+        return;
+    }
     NSUInteger f = MSFlagForMac(mac); NSEvent *e = [NSEvent new]; e.keyCode = mac; e.timestamp = CACurrentMediaTime(); e.locationInWindow = g_mouse;
     if (chars) e.characters = e.charactersIgnoringModifiers = chars;
     e.msTyped = typed;
@@ -1474,10 +1523,21 @@ static void MSAttachKeyboard(GCKeyboard *kb) {
 }
 /* hardware mouse through GameController (GCMouse): an iPhone has no UIKit pointer, so this is the only way a mouse reaches
    the game there. Gameplay (pointer locked): relative motion for the camera, sent once per game frame. Menus: moves a
-   cursor over the game view (buttons held = drag). Left/right button and the wheel go to the game view. Speed follows
-   the start screen's Look sensitivity (its default 1.5 = 1x) times MouseSpeed (plist, default 1). While a GCMouse is
-   connected, UIKit pointer events (iPad) are ignored so nothing arrives twice. */
+   cursor over the game view (buttons held = drag). Left/middle/right button and the wheel go to the game view. Speed =
+   the start screen's Mouse speed (CyPortMouseSpeed, default 1) times MouseSpeed (plist, default 1); the game's own
+   mouse sensitivity setting applies on top. While a GCMouse is connected, UIKit pointer events (iPad) are ignored so
+   nothing arrives twice. */
 static os_unfair_lock g_gcmLock = OS_UNFAIR_LOCK_INIT;
+static _Atomic double g_gcmGap;                  /* average time between the mouse's motion reports (s) */
+static double g_gcmDrainUntil;                   /* pending motion is handed out evenly until then (under g_gcmLock) */
+static BOOL g_gcmMiddle;
+static double MSMouseSpeed(void) {
+    static double s; if (s) return s;
+    double ui = [NSUserDefaults.standardUserDefaults doubleForKey:@"CyPortMouseSpeed"]; if (ui < 0.1 || ui > 10) ui = 1;
+    s = ui * MSCfgD(@"MouseSpeed", 1.0); if (s <= 0) s = 1;
+    MSLogf(@"mouse speed %.2fx", s);
+    return s;
+}
 static CGPoint MSGCMouseAt(MSHostView *h) {
     if (g_pointerLocked && !g_ovCapture /* CET overlay: the mouse points at its windows */) return CGPointMake(h.bounds.size.width / 2, h.bounds.size.height / 2);
     if (!g_gcmCursorSet) { g_gcmCursor = CGPointMake(h.bounds.size.width / 2, h.bounds.size.height / 2); g_gcmCursorSet = YES; }
@@ -1489,7 +1549,7 @@ static void MSGCMouseMove(MSHostView *h, CGPoint d) {
     CGPoint c = MSGCMouseAt(h);
     c.x = fmin(fmax(c.x + d.x, 0), h.bounds.size.width - 1); c.y = fmin(fmax(c.y + d.y, 0), h.bounds.size.height - 1);
     g_gcmCursor = c; MSOpenMouseGate();
-    NSEvent *e = [h msEvent:(g_gcmLeft ? MSLDrag : g_gcmRight ? MSRDrag : MSMouseMoved) at:c];
+    NSEvent *e = [h msEvent:(g_gcmLeft ? MSLDrag : g_gcmRight ? MSRDrag : g_gcmMiddle ? MSODrag : MSMouseMoved) at:c];
     double k = MSAKScale(); e.deltaX = d.x * k; e.deltaY = d.y * k;
     MSDispatch(e);
 }
@@ -1507,15 +1567,16 @@ void MacShimWarpCursor(double x, double y) {
 static void MSGCMouseFlush(void) {
     if (!g_gcmCount) return;
     MSHostView *h = g_hostView; if (!h) return;
-    /* AssistiveTouch hands mouse motion over unevenly (often 10-30 times a second), so part of what's pending is kept
-       for the next frame to even it out. Time based (MouseSmoothMs, default 10 ms; 0 = off): at 60 FPS ~a third is
-       kept, at low FPS (long frames) almost nothing - the game only reads input once per frame, so holding motion back
-       on a slow frame was felt as lag. */
-    static double tau = -1, last; if (tau < 0) { tau = MSCfgD(@"MouseSmoothMs", 10) / 1000; if (tau < 0) tau = 0; }
-    double now = CACurrentMediaTime(), dt = last ? now - last : 1 / 60.0; last = now;
-    double keep = tau > 0 ? exp(-dt / tau) : 0;
+    /* AssistiveTouch (iPhone) reports mouse motion only every 20-40 ms, unevenly; the game takes it once per frame. Sent
+       as it came, one frame got two reports and the next none - jitter, worst at 30 FPS. So each report is played out
+       evenly over the time until the next one is due (the mouse's average report gap, see the motion handler): every
+       frame gets its share. A real mouse (iPad, 125-1000 reports a second) has a gap of a few ms - its motion goes out
+       at once. */
+    static double last;
+    double now = CACurrentMediaTime(), prev = last ? last : now - 1 / 60.0; last = now;
     os_unfair_lock_lock(&g_gcmLock);
-    CGPoint all = g_gcmPending, d = CGPointMake(all.x * (1 - keep), all.y * (1 - keep));
+    double left = g_gcmDrainUntil - prev, f = (now >= g_gcmDrainUntil || left <= 0) ? 1 : fmin((now - prev) / left, 1);
+    CGPoint all = g_gcmPending, d = CGPointMake(all.x * f, all.y * f);
     if (fabs(all.x) < 0.5 && fabs(all.y) < 0.5) d = all;  /* the tail: send the rest */
     g_gcmPending.x -= d.x; g_gcmPending.y -= d.y;
     os_unfair_lock_unlock(&g_gcmLock);
@@ -1538,6 +1599,44 @@ static void MSGCMouseButton(BOOL right, BOOL down) {
         MSOpenMouseGate(); [h msButton:down right:right at:MSGCMouseAt(h)];
     });
 }
+/* middle button (wheel click): the game's otherMouseDown: treats any other button as the middle one */
+static void MSGCMouseMiddle(BOOL down) {
+    MSMainAsync(^{
+        MSHostView *h = g_hostView; if (!h || down == g_gcmMiddle) return;
+        MSGCMouseFlush(); g_gcmMiddle = down; MSOpenMouseGate();
+        NSEvent *e = [h msEvent:(down ? MSODown : MSOUp) at:MSGCMouseAt(h)]; e.clickCount = 1; e.buttonNumber = 2; MSDispatch(e);
+    });
+}
+/* Scrolling. The game's scrollWheel: takes ONE step per event in the sign of scrollingDeltaY (0 counts as a step
+   down) and drops any event that comes within 33 ms of the last one it took. Sending the mouse's scroll values
+   straight on lost steps on a fast spin and made a trackpad or free-spinning wheel jump through the weapons. Here:
+   the first value of a scroll (or a change of direction) is one step at once; after that every ScrollNotch (plist,
+   default 1 - one wheel notch) of scrolling is a step. Steps go out at most one per 40 ms, at most 3 waiting, so none
+   is dropped and a long trackpad flick doesn't keep scrolling after the fingers stop. No event without a vertical part. */
+static int g_scrollWaiting, g_scrollDir; static double g_scrollAcc, g_scrollLastIn, g_scrollLastOut; static BOOL g_scrollPumping;
+static void MSScrollPump(void) {                             /* main thread */
+    MSHostView *h = g_hostView; if (!h || !g_scrollWaiting) { g_scrollPumping = NO; return; }
+    double now = CACurrentMediaTime(), wait = 0.04 - (now - g_scrollLastOut);
+    if (wait > 0) { g_scrollPumping = YES; MSAfter(wait, ^{ MSScrollPump(); }); return; }
+    g_scrollWaiting--; g_scrollLastOut = now; MSOpenMouseGate();
+    NSEvent *e = [h msEvent:MSScroll at:MSGCMouseAt(h)];
+    e.scrollingDeltaY = e.deltaY = g_scrollDir; e.scrollingDeltaX = e.deltaX = 0; e.hasPreciseScrollingDeltas = NO;
+    MSDispatch(e);
+    if (g_scrollWaiting) { g_scrollPumping = YES; MSAfter(0.04, ^{ MSScrollPump(); }); } else g_scrollPumping = NO;
+}
+static void MSScrollInput(double y, double notch) {          /* main thread; y > 0 = wheel turned away from you */
+    if (fabs(y) < 1e-6) return;
+    static int logged; if (logged++ < 12) MSLogf(@"mouse: scroll %+.3f", y);
+    int dir = y > 0 ? 1 : -1; double now = CACurrentMediaTime();
+    BOOL fresh = now - g_scrollLastIn > 0.15 || dir != g_scrollDir; g_scrollLastIn = now;
+    int steps = 0;
+    if (fresh) { if (dir != g_scrollDir) g_scrollWaiting = 0; g_scrollDir = dir; g_scrollAcc = 0; steps = 1; }
+    else { g_scrollAcc += fabs(y); while (g_scrollAcc >= notch) { g_scrollAcc -= notch; steps++; } }
+    if (!steps) return;
+    g_scrollWaiting = MIN(g_scrollWaiting + steps, 3);
+    if (!g_scrollPumping) MSScrollPump();
+}
+static double MSScrollNotch(void) { static double n; if (!n) { n = MSCfgD(@"ScrollNotch", 1.0); if (n <= 0) n = 1; } return n; }
 /* Mice are counted once each (iOS can announce one that GCMouse.mice already listed, and AssistiveTouch's virtual mouse
    comes and goes every few seconds - the old plain counter crept up and never got back to 0). A mouse only takes over
    (touch controls hidden, taps = clicks) once it has really been moved or its right button / wheel used: with
@@ -1565,25 +1664,62 @@ static void MSAttachMouse(GCMouse *m) {                       /* main thread */
     [g_gcmMice addObject:m]; g_gcmConnectAt = CACurrentMediaTime();
     static dispatch_queue_t q; if (!q) q = dispatch_queue_create("cyport.mouse", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     m.handlerQueue = q;                                    /* handlers run at once, off the busy main thread */
-    static double speed; if (!speed) speed = MSCfgD(@"MouseSpeed", 1.0);
     __weak GCMouse *wm = m; __block int moved = 0;
     in.mouseMovedHandler = ^(GCMouseInput *mi, float dx, float dy) {
-        double k = speed * MSLookSensitivity() / 1.5;
-        g_gcmMoves++; g_gcmLastMoveAt = CACurrentMediaTime();
+        double k = MSMouseSpeed(), now = CACurrentMediaTime(), gap = now - g_gcmLastMoveAt;
+        /* time between reports; pauses don't count, nor reports < 2 ms apart (AssistiveTouch hands several over in one
+           burst, then nothing for 50 ms - it's the gap between bursts that needs smoothing) */
+        if (gap > 0.002 && gap < 0.25) g_gcmGap = g_gcmGap > 0 ? g_gcmGap * 0.95 + gap * 0.05 : gap;
+        g_gcmMoves++; g_gcmLastMoveAt = now;
         static int logged; if (logged++ < 3) MSLogf(@"mouse: motion %+.1f %+.1f", dx, dy);
         if ((dx != 0 || dy != 0) && ++moved == 3) MSGCMouseUsed(wm);
-        os_unfair_lock_lock(&g_gcmLock); g_gcmPending.x += dx * k; g_gcmPending.y -= dy * k; os_unfair_lock_unlock(&g_gcmLock);   /* GC: +y is up */
+        /* play this report out over one report gap (MouseSmoothMs = fixed time instead, 0 = at once); at most 50 ms */
+        static double fixed = -2; if (fixed == -2) { id v = MSConfig()[@"MouseSmoothMs"]; fixed = v ? fmax([v doubleValue], 0) / 1000 : -1; }
+        double spread = fixed >= 0 ? fixed : (g_gcmGap > 0.006 ? fmin(g_gcmGap, 0.05) : 0);
+        os_unfair_lock_lock(&g_gcmLock); g_gcmPending.x += dx * k; g_gcmPending.y -= dy * k;   /* GC: +y is up */
+        g_gcmDrainUntil = now + spread; os_unfair_lock_unlock(&g_gcmLock);
     };
     in.leftButton.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL pressed) { MSGCMouseButton(NO, pressed); };
     in.rightButton.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL pressed) { if (pressed) MSGCMouseUsed(wm); MSGCMouseButton(YES, pressed); };
+    in.middleButton.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL pressed) { if (pressed) MSGCMouseUsed(wm); MSGCMouseMiddle(pressed); };
+    [in.auxiliaryButtons enumerateObjectsUsingBlock:^(GCControllerButtonInput *b, NSUInteger i, BOOL *stop) {
+        b.pressedChangedHandler = ^(GCControllerButtonInput *bb, float v, BOOL pressed) {      /* the game has no use for them */
+            static int n; if (pressed && n++ < 3) MSLogf(@"mouse: side button %lu (the game doesn't use side buttons)", (unsigned long)i + 4);
+        };
+    }];
     in.scroll.valueChangedHandler = ^(GCControllerDirectionPad *pad, float x, float y) {
         if (x == 0 && y == 0) return;
         MSGCMouseUsed(wm);
-        MSMainAsync(^{ MSHostView *h = g_hostView; if (h) { MSOpenMouseGate(); [h msScrollBy:CGPointMake(x * 10, y * 10) at:MSGCMouseAt(h)]; } });
+        MSMainAsync(^{ MSScrollInput(y, MSScrollNotch()); });
     };
     MSGCMouseRecount();
     MacShimSetPointerLocked(g_pointerLocked);                 /* re-evaluates prefersPointerLocked */
-    MSLogf(@"mouse connected: %@ (GameController) - it takes over from the touch controls once it's moved", m.vendorName ?: @"mouse");
+    MSLogf(@"mouse connected: %@ (GameController%s) - it takes over from the touch controls once it's moved", m.vendorName ?: @"mouse",
+           in.middleButton ? ", middle button" : "");
+    /* iPhone: iOS passes a mouse on to apps only while AssistiveTouch is on (iPad always does). Without it the mouse
+       connects but nothing ever arrives - say so instead of leaving a dead mouse. */
+    if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone && !UIAccessibilityIsAssistiveTouchRunning()) {
+        long long movesAt = g_gcmMoves;
+        MSAfter(2, ^{
+            if (g_gcmMoves != movesAt || UIAccessibilityIsAssistiveTouchRunning()) return;
+            static NSString *const tip = @"Mouse connected - on iPhone it needs AssistiveTouch:\nSettings › Accessibility › Touch › AssistiveTouch";
+            MSLogf(@"mouse: AssistiveTouch is off - the iPhone keeps the mouse from apps; told the player");
+            MSBanner(tip);
+            MSAfter(10, ^{ if (MSBannerIs(tip)) MSBanner(nil); });
+        });
+    }
+}
+/* everything the game was told is held (keys, mouse buttons) is let go - when the app loses focus or a keyboard /
+   mouse goes away mid-press, the release never comes. Main thread. */
+static void MSReleaseHeldInput(const char *why) {
+    int n = 0;
+    for (int c = 0; c < 256; c++) if (g_keyHeld[c]) { MSKey((GCKeyCode)c, NO); n++; }
+    MSHostView *h = g_hostView;
+    if (h && g_gcmRight) { g_gcmRight = NO; [h msButton:NO right:YES at:MSGCMouseAt(h)]; n++; }
+    if (g_gcmMiddle) { MSGCMouseMiddle(NO); n++; }
+    if (g_leftBy) { int by = g_leftBy; MSLeftPress(by, NO); n++; }
+    g_scrollWaiting = 0;
+    if (n) MSLogf(@"input: %s - let go of %d held key(s)/button(s)", why, n);
 }
 /* Controller only: while a real controller is connected, no mouse, scroll or keyboard event reaches the game. The game
    switches its whole input mode (prompts, camera, menu cursor) to keyboard + mouse on any such event and back on the
@@ -3364,6 +3500,7 @@ static pthread_mutex_t g_driveLock = PTHREAD_MUTEX_INITIALIZER;
 static dispatch_semaphore_t g_readSlots;
 static _Atomic double g_readRate;                /* game-file read cap in bytes per second, 0 = none (set in ms_read) */
 static UILabel *g_driveBanner;
+static BOOL MSBannerIs(NSString *text) { return [g_driveBanner.text isEqualToString:text]; }
 static int (*k_close)(int);
 static off_t (*k_lseek)(int, off_t, int);
 static ssize_t (*k_read)(int, void *, size_t);
@@ -6086,7 +6223,7 @@ static void MSStartReadProgress(void) {
                 if (tick % 60 == 59 && fr > 60) { NSString *rs = MSRenderWidthReport(); if (rs) MSLogf(@"%@", rs); }
                 if (tick % 60 == 59 && fr > 60) { NSString *sp = MSSpinReport(30); if (sp) MSLogf(@"%@", sp); }
                 if (tick % 60 == 59 && fr > 60) { NSString *ps = MSPSOReport(); if (ps) MSLogf(@"%@", ps); }
-                if (g_gcmCount) { static long long lm, lh; static long long lc; MSLogf(@"mouse: %lld motion events, %lld clicks, %lld pointer positions in the last 5 s (%s)", g_gcmMoves - lm, g_gcmClicks - lc, g_gcmHovers - lh, g_pointerLocked ? "gameplay" : "menu"); lm = g_gcmMoves; lh = g_gcmHovers; lc = g_gcmClicks; }
+                if (g_gcmCount) { static long long lm, lh; static long long lc; MSLogf(@"mouse: %lld motion events, %lld clicks, %lld pointer positions in the last 5 s (%s), reports every %.1f ms", g_gcmMoves - lm, g_gcmClicks - lc, g_gcmHovers - lh, g_pointerLocked ? "gameplay" : "menu", g_gcmGap * 1000); lm = g_gcmMoves; lh = g_gcmHovers; lc = g_gcmClicks; }
                 if (tick % 120 == 99 && fr > 1500) { NSString *ws = MSSampleWorkers(); if (ws) MSLogf(@"worker samples: %@", ws); }
                 if (diag && tick % 20 == 19) MSLogf(@"pools:%@", MSPoolUsage());
                 if (diag && tick % 20 == 19) MSLogf(@"%@", MSMemoryBreakdown());
@@ -7077,6 +7214,9 @@ __attribute__((constructor)) static void MSInit(void) {
             }];
             if (GCKeyboard.coalescedKeyboard) MSAttachKeyboard(GCKeyboard.coalescedKeyboard);
             [NSNotificationCenter.defaultCenter addObserverForName:GCKeyboardDidConnectNotification object:nil queue:nil usingBlock:^(NSNotification *n) { MSAttachKeyboard(n.object); }];
+            [NSNotificationCenter.defaultCenter addObserverForName:GCKeyboardDidDisconnectNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+                MSMainAsync(^{ MSReleaseHeldInput("keyboard disconnected"); });
+            }];
             for (GCMouse *m in GCMouse.mice) MSAttachMouse(m);
             [NSNotificationCenter.defaultCenter addObserverForName:GCMouseDidConnectNotification object:nil queue:nil usingBlock:^(NSNotification *n) { GCMouse *gm = n.object; MSMainAsync(^{ MSAttachMouse(gm); }); }];
             [NSNotificationCenter.defaultCenter addObserverForName:GCMouseDidDisconnectNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
@@ -7086,6 +7226,7 @@ __attribute__((constructor)) static void MSInit(void) {
                     MSLogf(@"mouse disconnected (%d still in use)", (int)g_gcmCount);
                     MSHostView *h = g_hostView; if (!h) return;
                     if (g_gcmRight) { g_gcmRight = NO; [h msButton:NO right:YES at:MSGCMouseAt(h)]; }
+                    if (g_gcmMiddle) MSGCMouseMiddle(NO);
                     if (g_leftBy == 2) MSLeftPress(2, NO);
                 });
             }];
