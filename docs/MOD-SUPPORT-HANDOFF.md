@@ -1,5 +1,7 @@
 # Mod support: handoff for an AI coding assistant
 
+> Developer notes for the experimental mod-support branch. See [the player mod guide](MODS.md) for the standard release.
+
 Short, factual brief for whoever (human or AI) picks this branch up. The long version, with the design for shipping
 without a personal certificate and the proposed PR series, is `docs/MOD-SUPPORT-INTEGRATION.md`. Read that next.
 
