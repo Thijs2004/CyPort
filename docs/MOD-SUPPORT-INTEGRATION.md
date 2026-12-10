@@ -1,5 +1,7 @@
 # Mod support for CyPort: integration and distribution plan
 
+> Historical integration proposal. The device results below apply to its experimental branch, not the standard release. See [the player mod guide](MODS.md) for released features.
+
 Audience: the CyPort maintainer. This describes the work on the branch `mod-support` (one commit on top of
 `main`), how it could be merged in small steps, and how it can be shipped so that **no one's personal signing
 certificate is involved**. Sections 1 and 2 describe what exists and runs today; section 3 is a design that is
