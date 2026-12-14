@@ -744,17 +744,58 @@ static double g_lookFingerAt;                         /* last time the look fing
 static int MSLookMode(void) {
     static int m = -1; if (m >= 0) return m;
     id v = MSConfig()[@"LookMode"];
-    if ([v isEqual:@"mouse"]) m = 0; else if ([v isEqual:@"swipe"]) m = 1; else if ([v isEqual:@"stick"]) m = 2;
-    else { NSNumber *n = [NSUserDefaults.standardUserDefaults objectForKey:@"CyPortLookMode"]; m = n && n.intValue >= 0 && n.intValue <= 2 ? n.intValue : 2; }
+    if ([v isEqual:@"mouse"] || [v isEqual:@"drag"]) m = 0; else if ([v isEqual:@"swipe"]) m = 1; else if ([v isEqual:@"stick"]) m = 2;
+    else { NSNumber *n = [NSUserDefaults.standardUserDefaults objectForKey:@"CyPortLookMode"]; m = n && n.intValue >= 0 && n.intValue <= 2 ? n.intValue : 0; }
     g_lookStick = m != 0;
-    MSLogf(@"touch pad: camera = %@", m == 2 ? @"floating right stick" : m == 1 ? @"swipe" : @"mouse look");
+    MSLogf(@"touch pad: camera = %@", m == 2 ? @"floating right stick" : m == 1 ? @"swipe" : @"drag (mouse look, resampled)");
     return m;
+}
+/* once, at app start (before the start screen reads it): Drag became the default camera; the old default (floating
+   stick) moves to it, a chosen Swipe stays */
+__attribute__((constructor)) static void MSLookDragDefault(void) {
+    NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
+    if ([u boolForKey:@"CyPortLookDragDefault"]) return;
+    if ([u integerForKey:@"CyPortLookMode"] != 1) [u setInteger:0 forKey:@"CyPortLookMode"];
+    [u setBool:YES forKey:@"CyPortLookDragDefault"];
 }
 static void MSLookFlushStick(double dt);
 static void MSPadFlushCoalesced(void);
 static void MSGCMouseFlush(void);
 static double MSLookSensitivity(void);
 static void MSLookAdd(CGPoint d) { os_unfair_lock_lock(&g_lookLock); g_lookPending.x += d.x; g_lookPending.y += d.y; os_unfair_lock_unlock(&g_lookLock); }
+/* Drag camera (Touch camera "Drag", mouse look): the finger moves the camera like a mouse, as in other mobile shooters.
+   Touches come at 120 Hz in bursts and the game's frames at 30-60 Hz, never lined up, so handing over "what arrived
+   since the last frame" gave uneven steps - 2 samples one frame, 4 the next: the jank. Instead every touch sample is
+   kept with its own timestamp, and each game frame gets the finger's path up to a moment a few ms back (LookResampleMs,
+   default 8), interpolated between samples: equal time, equal share of the movement, nothing lost or added. */
+typedef struct { double t, x, y; } MSLookSamp;
+static MSLookSamp g_lsBuf[256]; static int g_lsN; static double g_lsX, g_lsY, g_lsSentX, g_lsSentY;
+static void MSLookSampleAt(double t, CGPoint d) {                 /* any thread; d already scaled */
+    os_unfair_lock_lock(&g_lookLock);
+    g_lsX += d.x; g_lsY += d.y;
+    if (g_lsN == 256) { memmove(g_lsBuf, g_lsBuf + 128, 128 * sizeof *g_lsBuf); g_lsN = 128; }
+    if (g_lsN && t <= g_lsBuf[g_lsN - 1].t) t = g_lsBuf[g_lsN - 1].t + 1e-6;
+    g_lsBuf[g_lsN++] = (MSLookSamp){ t, g_lsX, g_lsY };
+    os_unfair_lock_unlock(&g_lookLock);
+}
+static CGPoint MSLookResampled(double now) {                      /* game thread, once per frame: the movement to send */
+    static double lat = -1; if (lat < 0) { lat = MSCfgD(@"LookResampleMs", 8) / 1000.0; if (lat < 0) lat = 0; if (lat > 0.05) lat = 0.05; }
+    double T = now - lat, x, y;
+    os_unfair_lock_lock(&g_lookLock);
+    if (!g_lsN) { os_unfair_lock_unlock(&g_lookLock); return CGPointZero; }
+    MSLookSamp *b = g_lsBuf; int n = g_lsN;
+    if (T >= b[n - 1].t) { x = b[n - 1].x; y = b[n - 1].y; }
+    else if (T <= b[0].t) { x = g_lsSentX; y = g_lsSentY; }
+    else {
+        int i = n - 2; while (i > 0 && b[i].t > T) i--;
+        double f = (T - b[i].t) / (b[i + 1].t - b[i].t);
+        x = b[i].x + (b[i + 1].x - b[i].x) * f; y = b[i].y + (b[i + 1].y - b[i].y) * f;
+        if (i > 0) { memmove(b, b + i, (n - i) * sizeof *b); g_lsN = n - i; }   /* keep one sample before T */
+    }
+    CGPoint d = CGPointMake(x - g_lsSentX, y - g_lsSentY); g_lsSentX = x; g_lsSentY = y;
+    os_unfair_lock_unlock(&g_lookLock);
+    return d;
+}
 
 /* a touch's position on the game's view. A touch on another screen (the phone while the picture is on a TV) maps
    by position: the whole phone screen covers the whole picture. */
@@ -1378,11 +1419,9 @@ static void MSAnnounceEarlyPads(void);
             int lm = MSLookMode();
             if (lm == 2) {}                              /* floating stick: set straight from the touches */
             else if (g_lookStick && tn - lastFlush > 0.006) { MSLookFlushStick(lastFlush ? tn - lastFlush : 1 / 30.0); lastFlush = tn; }
-            else if (!g_lookStick && tn - lastFlush > 0.006) {
-                os_unfair_lock_lock(&g_lookLock); CGPoint d = CGPointMake(g_lookPending.x * (1 - keep), g_lookPending.y * (1 - keep));
-                if (fabs(g_lookPending.x) < 0.05 && fabs(g_lookPending.y) < 0.05) d = g_lookPending;     /* tail: send the rest */
-                g_lookPending.x -= d.x; g_lookPending.y -= d.y; os_unfair_lock_unlock(&g_lookLock);
-                if (d.x != 0 || d.y != 0) { MSHostView *h = g_hostView; if (h) [h msMouseDelta:d]; lastFlush = tn; }
+            else if (!g_lookStick && tn - lastFlush > 0.004) {           /* drag camera: resampled finger path (MSLookResampled) */
+                (void)keep; CGPoint d = MSLookResampled(tn);
+                if (fabs(d.x) > 1e-4 || fabs(d.y) > 1e-4) { MSHostView *h = g_hostView; if (h) [h msMouseDelta:d]; lastFlush = tn; }
             }
             MSGCMouseFlush();
         }
@@ -6326,6 +6365,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
             [self msLeftStick:p];
         } else if (!_lookTouch && !_rTouch && _rHome.x < -500) {     /* with the right stick on screen only the stick looks around */
             _lookTouch = t; _lookLast = p; _lookT = t.timestamp; _lookX = _lookY = 0;
+            if (!g_lookStick) MSLookSampleAt(t.timestamp, CGPointZero);
             if (MSLookMode() == 2 && g_pad) { _lookC = p; _rBase.opacity = _rKnob.opacity = 1; [self msLookStick:p]; }
         }
     }
@@ -6340,7 +6380,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
             /* Dragging the shoot finger in Gun mode aims the camera without letting go of RT or Auto-ADS */
             if (!_lookTouch && !_rTouch && _rHome.x < -500) {         /* drag-to-aim on FIRE: not with the right stick on screen */
                 if (!_shootAiming && hypot(p.x - _shootStart.x, p.y - _shootStart.y) > 4) {
-                    _shootAiming = YES;
+                    _shootAiming = YES; if (!g_lookStick) MSLookSampleAt(t.timestamp, CGPointZero);
                     if (MSLookMode() == 2 && g_pad) { _lookC = p; _rBase.opacity = _rKnob.opacity = 1; }
                 }
                 if (_shootAiming) {
@@ -6350,7 +6390,8 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
                         static double sScale; if (!sScale) sScale = MSCfgD(@"LookMouseScale", 2.0) * MSLookSensitivity();
                         double k = g_lookStick ? 1 : sScale * _lookSpeed;
                         CGPoint q = p; NSArray *cs = [e coalescedTouchesForTouch:t]; if (cs.count) q = [cs.lastObject locationInView:self];
-                        MSLookAdd(CGPointMake((q.x - _shootLast.x) * k, (q.y - _shootLast.y) * k));
+                        if (g_lookStick) MSLookAdd(CGPointMake((q.x - _shootLast.x) * k, (q.y - _shootLast.y) * k));
+                        else { CGPoint last = _shootLast; for (UITouch *c in cs.count ? cs : @[ t ]) { CGPoint r = [c locationInView:self]; MSLookSampleAt(c.timestamp, CGPointMake((r.x - last.x) * k, (r.y - last.y) * k)); last = r; } q = last; }
                         _shootLast = q; _lookMoved = g_lookFingerAt = CACurrentMediaTime();
                     }
                 }
@@ -6369,7 +6410,8 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
                 static double scale; if (!scale) scale = MSCfgD(@"LookMouseScale", 2.0) * MSLookSensitivity();
                 double k = g_lookStick ? 1 : scale * _lookSpeed;
                 CGPoint q = p; NSArray *cs = [e coalescedTouchesForTouch:t]; if (cs.count) q = [cs.lastObject locationInView:self];
-                MSLookAdd(CGPointMake((q.x - _lookLast.x) * k, (q.y - _lookLast.y) * k));
+                if (g_lookStick) MSLookAdd(CGPointMake((q.x - _lookLast.x) * k, (q.y - _lookLast.y) * k));
+                else { CGPoint last = _lookLast; for (UITouch *c in cs.count ? cs : @[ t ]) { CGPoint r = [c locationInView:self]; MSLookSampleAt(c.timestamp, CGPointMake((r.x - last.x) * k, (r.y - last.y) * k)); last = r; } q = last; }
                 _lookLast = q; _lookT = t.timestamp; _lookMoved = g_lookFingerAt = CACurrentMediaTime();
                 continue;
             }

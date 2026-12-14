@@ -301,7 +301,7 @@ private struct LauncherView: View {
     /// read by the shim (MSPadOnly): with a controller connected the game gets no touch, mouse or keyboard input
     @AppStorage("CyPortKBMWithController") private var kbmWithController = false
     /// read by the shim (MSLookMode): 2 = floating right stick (like DK Bananza / Mario Kart World), 1 = swipe
-    @AppStorage("CyPortLookMode") private var lookMode = 2
+    @AppStorage("CyPortLookMode") private var lookMode = 0
     /// read by the shim (MSTouchClassic): 0 = Cyberpunk look (HUD icons, layouts that switch on foot / gun / car), 1 = Classic
     /// (the round labelled buttons and the one layout of CyPort 1.7)
     @AppStorage("CyPortTouchStyle") private var touchStyle = 0
@@ -361,7 +361,9 @@ private struct LauncherView: View {
         case .mixAudio: flip($mixAudio)
         case .touchStyle: touchStyle = k == .a ? 1 - touchStyle : (k == .right ? 1 : 0)                  // Cyberpunk (0) is on the left
         case .rightStick: flip($rightStick)
-        case .lookMode: lookMode = k == .a ? (lookMode == 2 ? 1 : 2) : (k == .right ? 1 : 2)        // Stick (2) is on the left
+        case .lookMode:                                                       // on screen: Drag (0), Stick (2), Swipe (1)
+            let order = [0, 2, 1], i = order.firstIndex(of: lookMode) ?? 0
+            lookMode = order[k == .a ? (i + 1) % 3 : max(0, min(2, i + (k == .right ? 1 : -1)))]
         case .sensitivity:
             guard k != .a else { return }
             let step = (rep ? 0.1 : 0.05) * (k == .right ? 1 : -1)
@@ -382,7 +384,7 @@ private struct LauncherView: View {
         model.overlay = 1
         smoothPacing = true; gameThread = true; lowLatency = false; appleFrameGen = false
         vibration = true; adaptiveTriggers = true; kbmWithController = false; phoneRumble = true; memoryHeadroom = UserDefaults.standard.bool(forKey: "CyPortHeadroomAuto"); graphicsTrim = 0; fewerCars = false; lighterTextures = false
-        lookMode = 2; touchStyle = 0; rightStick = false; touchHaptics = true; lookSensitivity = 1.5; mouseSpeed = 1
+        lookMode = 0; touchStyle = 0; rightStick = false; touchHaptics = true; lookSensitivity = 1.5; mouseSpeed = 1
         silentModeSound = true; mixAudio = false; shortSavePath = true
         let d = UserDefaults.standard
         for k in d.dictionaryRepresentation().keys where k.hasPrefix("CyPortTouchLayout-") { d.removeObject(forKey: k) }
@@ -635,13 +637,14 @@ private struct LauncherView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.7))
                         Picker("Touch camera", selection: $lookMode) {
+                            Text("Drag").tag(0)
                             Text("Stick").tag(2)
                             Text("Swipe").tag(1)
                         }
                         .pickerStyle(.segmented)
                         .frame(width: 300)
                         .padFocus(on(.lookMode), radius: 9)
-                        Text(lookMode == 2 ? "Right side is a floating stick: hold to keep turning. Same feel at any frame rate." : "Swipe the right side: the camera follows your finger's speed.")
+                        Text(lookMode == 0 ? "Drag on the right side: the camera follows your finger directly, like other mobile shooters." : lookMode == 2 ? "Right side is a floating stick: hold to keep turning. Same feel at any frame rate." : "Swipe the right side: the camera follows your finger's speed.")
                             .font(.caption).foregroundStyle(.white.opacity(0.5)).frame(width: 300, alignment: .leading)
                     }
                     .id(LFocus.lookMode)
