@@ -4937,9 +4937,11 @@ static double MSLookSensitivity(void) {
     double v = [NSUserDefaults.standardUserDefaults doubleForKey:@"CyPortLookSensitivity"];
     return v >= 0.25 && v <= 4 ? v : 1.5;
 }
+static _Atomic BOOL g_rStickHeld;                     /* a thumb is on the fixed right stick: it owns the camera */
 static void MSLookFlushStick(double dt) {
     static float vx, vy; static double full = 0, curve = 0;
     if (!g_pad) return;
+    if (g_rStickHeld) { vx = vy = 0; os_unfair_lock_lock(&g_lookLock); g_lookPending = CGPointZero; os_unfair_lock_unlock(&g_lookLock); return; }
     if (!full) { id ls = MSConfig()[@"LookSpeed"]; double sp = ls ? [ls doubleValue] : 1; if (sp <= 0) sp = 1; full = 650 / (sp * MSLookSensitivity());
              MSLogf(@"look sensitivity %.2fx", MSLookSensitivity()); curve = MSCfgD(@"LookCurve", 0.6); }
     if (dt < 1 / 240.0) dt = 1 / 240.0; if (dt > 0.1) dt = 0.1;
@@ -5803,6 +5805,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
     BOOL _classic;                   /* start screen "Touch controls look": Classic = CyPort 1.7's round labelled buttons, one layout */
     BOOL _rStickOn, _selRStick;      /* start screen "Right stick for the camera": a fixed right thumbstick (and the editor picked it) */
     CAShapeLayer *_fBase, *_fKnob; CGFloat _rR;                    /* that stick's own layers (the floating camera stick has _rBase) */
+    CGPoint _rOrigin; double _rT0; CGPoint _rP0; CGFloat _rMax;     /* where the thumb landed on it (tilt is measured from there) */
 }
 - (MSCtl *)msCtlLabeled:(NSString *)l { for (MSCtl *c in _ctls) if ([c.label isEqual:l]) return c; return nil; }
 /* CET overlay: is this control off the screen? "CET" exists once CET asked for it (MSOverlaySetToggleHandler). While
@@ -6066,7 +6069,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
     [self msDrawStick:_stickBase knob:_stickKnob at:_lHome offset:CGPointZero r:g_stickR];
     _rBase.hidden = _rKnob.hidden = YES;
     if (_rHome.x > -500) [self msDrawStick:_fBase knob:_fKnob at:_rHome offset:CGPointZero r:_rR];
-    else { if (_rTouch) { _rTouch = nil; MSPadSetStick(g_pad.rightThumbstick, 0, 0); } _fBase.hidden = _fKnob.hidden = YES; }
+    else { if (_rTouch) { _rTouch = nil; g_rStickHeld = NO; MSPadSetStick(g_pad.rightThumbstick, 0, 0); } _fBase.hidden = _fKnob.hidden = YES; }
     [CATransaction commit];
 }
 - (void)msPlace:(MSCtl *)c {
@@ -6265,7 +6268,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
     for (UITouch *t in _faceOf) [all addObject:t];
     if (all.count) [self touchesEnded:all withEvent:nil];
     for (MSCtl *c in _ctls) if (c.touch) [self msRelease:c];
-    _moveTouch = _rTouch = _lookTouch = nil;
+    _moveTouch = _rTouch = _lookTouch = nil; g_rStickHeld = NO;
 }
 - (void)msDropGoneTouches {
     NSMutableSet *gone = [NSMutableSet set];
@@ -6309,7 +6312,11 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
             }
             [self msPaint:c]; [self msFeel]; continue;
         }
-        if (!_rTouch && [self msNear:p to:_rHome r:_rR + 25]) { _rTouch = t; _stickT0 = t.timestamp; _stickP0 = p; _stickMax = 0; [self msRightStick:p]; continue; }
+        if (!_rTouch && [self msNear:p to:_rHome r:_rR + 40]) {
+            _rTouch = t; g_rStickHeld = YES; _rOrigin = p; _rT0 = t.timestamp; _rP0 = p; _rMax = 0;
+            if (_lookTouch) { _lookTouch = nil; g_lookFingerAt = 0; _rBase.hidden = _rKnob.hidden = YES; }   /* the stick takes over the camera */
+            [self msRightStick:p]; continue;
+        }
         if (p.x < self.bounds.size.width * 0.45 || [self msNear:p to:_lHome r:85]) {    /* the editor may have put the stick further right */
             if (_moveTouch) continue;
             /* the stick stays where it is drawn (like the fixed right stick). On it: tilt from its centre. Anywhere else on
@@ -6317,7 +6324,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
             _moveTouch = t; _moveOrigin = [self msNear:p to:_lHome r:g_stickR + 25] ? _lHome : p;
             _stickT0 = t.timestamp; _stickP0 = p; _stickMax = 0;
             [self msLeftStick:p];
-        } else if (!_lookTouch) {
+        } else if (!_lookTouch && !_rTouch) {
             _lookTouch = t; _lookLast = p; _lookT = t.timestamp; _lookX = _lookY = 0;
             if (MSLookMode() == 2 && g_pad) { _lookC = p; _rBase.opacity = _rKnob.opacity = 1; [self msLookStick:p]; }
         }
@@ -6327,10 +6334,11 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
     if (_editing) { [self msEditTouches:ts phase:1]; return; }
     for (UITouch *t in ts) {
         CGPoint p = [t locationInView:self];
-        if (t == _moveTouch || t == _rTouch) _stickMax = MAX(_stickMax, hypot(p.x - _stickP0.x, p.y - _stickP0.y));
+        if (t == _moveTouch) _stickMax = MAX(_stickMax, hypot(p.x - _stickP0.x, p.y - _stickP0.y));
+        if (t == _rTouch) _rMax = MAX(_rMax, hypot(p.x - _rP0.x, p.y - _rP0.y));
         if (t == _shootTouch) {
             /* Dragging the shoot finger in Gun mode aims the camera without letting go of RT or Auto-ADS */
-            if (!_lookTouch) {
+            if (!_lookTouch && !_rTouch) {
                 if (!_shootAiming && hypot(p.x - _shootStart.x, p.y - _shootStart.y) > 4) {
                     _shootAiming = YES;
                     if (MSLookMode() == 2 && g_pad) { _lookC = p; _rBase.opacity = _rKnob.opacity = 1; }
@@ -6392,7 +6400,12 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
 /* the fixed right stick (start screen "Right stick for the camera"): the same feel as the floating camera stick - small dead
    zone, response curve (LookStickCurve), Look sensitivity shortens the throw - but it stays where it is drawn */
 - (void)msRightStick:(CGPoint)p {
-    CGFloat R = _rR, dx = p.x - _rHome.x, dy = p.y - _rHome.y, len = hypot(dx, dy), k = len > R ? R / len : 1, d = len * k;
+    /* tilt from where the thumb landed (not from the drawn centre: a thumb that landed off centre turned the camera at once,
+       which felt jumpy); past the ring that point comes along unseen, so turning back answers at once. The stick itself
+       stays where it is drawn. */
+    CGFloat R = _rR, dx = p.x - _rOrigin.x, dy = p.y - _rOrigin.y, len = hypot(dx, dy);
+    if (len > R) { _rOrigin.x = p.x - dx * R / len; _rOrigin.y = p.y - dy * R / len; dx = p.x - _rOrigin.x; dy = p.y - _rOrigin.y; len = R; }
+    CGFloat k = 1, d = len;
     static double curve = -1; if (curve < 0) { curve = MSCfgD(@"LookStickCurve", 0.7); if (curve < 0.3) curve = 0.3; if (curve > 1.5) curve = 1.5; }
     double full = R * 0.85 * 1.5 / MSLookSensitivity(); if (full > R) full = R; if (full < 12) full = 12;
     CGFloat dz = R * 0.07; float x = 0, y = 0;
@@ -6414,7 +6427,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
         _shootTouch = nil;
         if (_shootAiming && !_lookTouch) {
             _shootAiming = NO; g_lookFingerAt = 0;
-            if (MSLookMode() == 2 && g_pad) { MSPadSetStick(g_pad.rightThumbstick, 0, 0); _rBase.hidden = _rKnob.hidden = YES; }
+            if (MSLookMode() == 2 && g_pad && !_rTouch) { MSPadSetStick(g_pad.rightThumbstick, 0, 0); _rBase.hidden = _rKnob.hidden = YES; }
         } else {
             _shootAiming = NO;
         }
@@ -6433,7 +6446,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
     if (_editing && e) { [self msEditTouches:ts phase:2]; return; }
     dispatch_async(dispatch_get_main_queue(), ^{ [self msStickOpacity]; });
     for (UITouch *t in ts) {
-        if ((t == _moveTouch || t == _rTouch) && e && !g_pointerLocked && t.timestamp - _stickT0 < 0.25 && _stickMax < 12) {
+        if (((t == _moveTouch && t.timestamp - _stickT0 < 0.25 && _stickMax < 12) || (t == _rTouch && t.timestamp - _rT0 < 0.25 && _rMax < 12)) && e && !g_pointerLocked) {
             MSHostView *h = g_hostView; CGPoint q = MSTouchIn(t, h);     /* quick tap on a stick in a menu: a click */
             if (h) [h msClick:q right:NO];
         }
@@ -6443,13 +6456,13 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
             [self msDrawStick:_stickBase knob:_stickKnob at:_lHome offset:CGPointZero r:g_stickR];
             [CATransaction commit];
         } else if (t == _rTouch) {
-            _rTouch = nil; MSPadSetStick(g_pad.rightThumbstick, 0, 0);
+            _rTouch = nil; g_rStickHeld = NO; MSPadSetStick(g_pad.rightThumbstick, 0, 0);
             [CATransaction begin]; [CATransaction setDisableActions:YES];
             if (_rHome.x > -500) [self msDrawStick:_fBase knob:_fKnob at:_rHome offset:CGPointZero r:_rR];
             [CATransaction commit];
         } else if (t == _lookTouch) {
             _lookTouch = nil; _lookX = _lookY = 0; g_lookFingerAt = 0;   /* swipe: the stick eases back in MSLookFlushStick */
-            if (MSLookMode() == 2 && g_pad) { MSPadSetStick(g_pad.rightThumbstick, 0, 0); _rBase.hidden = _rKnob.hidden = YES; }
+            if (MSLookMode() == 2 && g_pad && !_rTouch) { MSPadSetStick(g_pad.rightThumbstick, 0, 0); _rBase.hidden = _rKnob.hidden = YES; }
         }
         if ([_faceOf objectForKey:t]) { [self msFaceTouch:t to:nil]; continue; }
         for (MSCtl *c in _ctls) if (c.touch == t) [self msRelease:c];
@@ -6497,7 +6510,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
         if (am != MSPadModeGun && _autoADS) {
             _autoADS = NO; _shootTouch = nil; _shootAiming = NO;
             MSCtl *lt = [self msCtlLabeled:@"LT"]; if (!lt.touch) MSPadSetButton(g_pad.leftTrigger, 0);
-            if (MSLookMode() == 2 && g_pad && !_lookTouch) { MSPadSetStick(g_pad.rightThumbstick, 0, 0); _rBase.hidden = _rKnob.hidden = YES; }
+            if (MSLookMode() == 2 && g_pad && !_lookTouch && !_rTouch) { MSPadSetStick(g_pad.rightThumbstick, 0, 0); _rBase.hidden = _rKnob.hidden = YES; }
         }
         /* buttons move with the mode: let go of the ones held (the move stick and camera finger stay), then the
            mode's layout (not while the layout editor is open: it edits the layout it opened with) */
