@@ -6279,6 +6279,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
 - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     if (_editing) { [self msEditTouches:ts phase:0]; return; }
     [self msDropGoneTouches];
+    dispatch_async(dispatch_get_main_queue(), ^{ [self msStickOpacity]; });
     for (UITouch *t in ts) {
         CGPoint p = [t locationInView:self]; MSCtl *c = [self msCtlAt:p];
         if (c.kind == MSCtlEdit) { [self msFeel]; [self msSetEditing:YES]; return; }
@@ -6430,6 +6431,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     if (_editing && e) { [self msEditTouches:ts phase:2]; return; }
+    dispatch_async(dispatch_get_main_queue(), ^{ [self msStickOpacity]; });
     for (UITouch *t in ts) {
         if ((t == _moveTouch || t == _rTouch) && e && !g_pointerLocked && t.timestamp - _stickT0 < 0.25 && _stickMax < 12) {
             MSHostView *h = g_hostView; CGPoint q = MSTouchIn(t, h);     /* quick tap on a stick in a menu: a click */
@@ -6454,6 +6456,15 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
     }
 }
 - (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self touchesEnded:ts withEvent:e]; }
+/* sticks are dimmed in menus; each one lights up on its own while a thumb is on it (touching one used to light all) */
+- (void)msStickOpacity {
+    BOOL play = g_pointerLocked || g_cursorHidden;
+    float l = play || _moveTouch ? 1 : 0.35, r = play || _rTouch ? 1 : 0.35, f = play || _lookTouch || _shootAiming ? 1 : 0.35;
+    if (_stickBase.opacity == l && _fBase.opacity == r && _rBase.opacity == f) return;
+    [CATransaction begin]; [CATransaction setDisableActions:YES];
+    _stickBase.opacity = _stickKnob.opacity = l; _fBase.opacity = _fKnob.opacity = r; _rBase.opacity = _rKnob.opacity = f;
+    [CATransaction commit];
+}
 - (void)msTick:(CADisplayLink *)l {
     BOOL want = g_frames > 60 && !(g_vpad ? g_realPad : MSRealControllerConnected()) && !g_gcmCount;
     {   /* CET overlay: its button stays when the pad is hidden; the pad's controls go while the overlay is open */
@@ -6472,9 +6483,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
     if (want != _shown) { _shown = want; self.hidden = !want; if (want) MSLogf(@"touch controls shown"); else { if (_editing) [self msSetEditing:NO]; [self msReleaseAll]; } }
     if (!want) return;
     [self msLayout];
-    float op = (g_pointerLocked || g_cursorHidden || _moveTouch || _rTouch || _lookTouch) ? 1 : 0.35;    /* sticks dimmed in menus */
-    if (_stickBase.opacity != op) { [CATransaction begin]; [CATransaction setDisableActions:YES];
-        _stickBase.opacity = _stickKnob.opacity = _rBase.opacity = _rKnob.opacity = _fBase.opacity = _fKnob.opacity = op; [CATransaction commit]; }
+    [self msStickOpacity];
     /* camera look is driven from touchesMoved; here it only stops when the finger rests */
     double now = CACurrentMediaTime();
     /* Poll REDengine player state on the game thread (~6.5 Hz) to auto-switch Car / Weapon / On-Foot controls */
