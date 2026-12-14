@@ -303,6 +303,7 @@ final class Downloader: @unchecked Sendable {
     private func onDisk(_ p: String) -> Int64 { (try? FileManager.default.attributesOfItem(atPath: dest.appendingPathComponent(p).path)[.size] as? NSNumber)?.int64Value ?? 0 }
 
     func run(progress: @escaping (Progress) -> Void) async throws {
+        try Task.checkCancellation()
         let fm = FileManager.default
         try fm.createDirectory(at: dest, withIntermediateDirectories: true)
         let total = plan.totalBytes
@@ -321,6 +322,7 @@ final class Downloader: @unchecked Sendable {
         var uses = [Int](repeating: 0, count: plan.chunkCount)
         for s in starts { for p in plan.files[s.file].parts[s.part...] { uses[p.chunk] += 1 } }
         var cache: [Int: Data] = [:], inflight: [Int: Task<Data, Error>] = [:]
+        defer { for task in inflight.values { task.cancel() } }
         let fetch = plan.fetch
         // the queue of parts still to write, in order
         var queue: [(file: Int, part: Int)] = []
@@ -380,8 +382,20 @@ final class Downloader: @unchecked Sendable {
             else {
                 let t = inflight[part.chunk] ?? Task { try await fetch(part.chunk) }
                 inflight[part.chunk] = nil
-                data = try await t.value
+                let prefetched = Array(inflight.values)
+                do {
+                    data = try await withTaskCancellationHandler {
+                        try await t.value
+                    } onCancel: {
+                        t.cancel()
+                        for task in prefetched { task.cancel() }
+                    }
+                } catch {
+                    try Task.checkCancellation() // URLSession may surface URLError.cancelled instead
+                    throw error
+                }
             }
+            try Task.checkCancellation()
             uses[part.chunk] -= 1
             if uses[part.chunk] > 0 { cache[part.chunk] = data } else { cache[part.chunk] = nil }
             guard part.offset + part.length <= data.count else { throw StoreError("a downloaded chunk is shorter than the manifest says") }
@@ -398,6 +412,7 @@ final class Downloader: @unchecked Sendable {
             // keep the decoded-chunk cache bounded (Epic chunks can be shared between far-apart files)
             if cache.count > 256 { for k in cache.keys.prefix(cache.count - 192) { cache[k] = nil } }
         }
+        try Task.checkCancellation()
         try? fm.removeItem(at: journalURL)
         ticker.cancel()
         progress(Progress(done: total, total: total, bytesPerSecond: 0, secondsLeft: 0, file: ""))
@@ -1519,17 +1534,26 @@ enum GameData {
 
     /// full check before an update: every file the store offers that this folder wants, content included (files
     /// checked before are skipped). Returns the paths that need downloading.
-    static func needed(_ root: URL, offered: [DLFile], progress: @escaping (String) -> Void) async -> Set<String> {
+    static func needed(_ root: URL, offered: [DLFile], progress: @escaping (String) -> Void) async throws -> Set<String> {
         let w = wanted(root); var cache = loadCache(root)
         let byPath = Dictionary(offered.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
-        var need = Set<String>(), toHash: [(String, [DLCheck])] = []
-        for p in w.keys {
-            guard let f = byPath[p] else { continue }                       // not offered (a language this store left out)
+        var need = Set<String>(), unavailable = Set<String>(), toHash: [(String, [DLCheck])] = []
+        for (p, entry) in w {
+            let f = byPath[p]
+            // A missing optional voice pack may be normal. Base files and the files of an installed
+            // expansion must either already match the selected build or be available to repair.
+            if f == nil && entry.group != "base" && entry.group != "ep1" { continue }
             let st = stamp(root, p)
-            if size(fileURL(root, p)) != f.size { need.insert(p) }
-            else if cache[p] != st { toHash.append((p, f.checks.isEmpty ? checks(w[p]!) : f.checks)) }
+            if f == nil && cache[p] == st { continue } // previously verified for this build, possibly from another store
+            let expectedSize = f?.size ?? entry.size
+            if size(fileURL(root, p)) != expectedSize {
+                if f != nil { need.insert(p) } else { unavailable.insert(p) }
+            } else if expectedSize != 0 && cache[p] != st {
+                let storeChecks = f?.checks ?? []
+                toHash.append((p, storeChecks.isEmpty ? checks(entry) : storeChecks))
+            }
         }
-        let total = toHash.reduce(Int64(0)) { $0 + (byPath[$1.0]?.size ?? 0) }
+        let total = toHash.reduce(Int64(0)) { $0 + (byPath[$1.0]?.size ?? w[$1.0]?.size ?? 0) }
         if total > 0 { progress("Checking the game files on your phone (\(total / 1_000_000_000) GB)…") }
         let results = await withTaskGroup(of: (String, Bool).self) { g -> [(String, Bool)] in
             var out: [(String, Bool)] = [], it = toHash.makeIterator(), running = 0
@@ -1538,8 +1562,17 @@ enum GameData {
             for await r in g { out.append(r); progress("Checking the game files on your phone (\(out.count) of \(toHash.count))…"); _ = add() }
             return out
         }
-        for (p, ok) in results { if ok { cache[p] = stamp(root, p) } else { need.insert(p); cache[p] = nil } }
+        for (p, ok) in results {
+            if ok { cache[p] = stamp(root, p) }
+            else {
+                cache[p] = nil
+                if byPath[p] != nil { need.insert(p) } else { unavailable.insert(p) }
+            }
+        }
         saveCache(root, cache)
+        if let example = unavailable.min() {
+            throw StoreError("This store cannot supply \(unavailable.count) required game file(s) for this update (for example, \(example)). Try the store that supplied this game copy.")
+        }
         return need
     }
 
@@ -1567,11 +1600,8 @@ enum GameData {
     static func updatePlan(_ p: DLPlan, root: URL, progress: @escaping (String) -> Void) async throws -> DLPlan {
         guard expected != nil else { throw StoreError("This CyPort build doesn't know its game data (no CyPortData.json).") }
         try checkVersion(p)
-        let offered = Dictionary(p.files.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
-        let need = await needed(root, offered: p.files, progress: progress)
+        let need = try await needed(root, offered: p.files, progress: progress)
         var q = p; q.files = p.files.filter { need.contains($0.path) }
-        let missing = need.filter { offered[$0] == nil }
-        if !missing.isEmpty { storeLog("update: \(missing.count) needed files not offered by this store (e.g. \(missing.first!))") }
         return q
     }
 }
