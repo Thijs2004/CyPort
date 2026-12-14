@@ -6311,13 +6311,10 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
         if (!_rTouch && [self msNear:p to:_rHome r:_rR + 25]) { _rTouch = t; _stickT0 = t.timestamp; _stickP0 = p; _stickMax = 0; [self msRightStick:p]; continue; }
         if (p.x < self.bounds.size.width * 0.45 || [self msNear:p to:_lHome r:85]) {    /* the editor may have put the stick further right */
             if (_moveTouch) continue;
-            /* like the camera stick: centred where the thumb lands (on the drawn stick or anywhere on the left side), then
-               it follows the thumb past its ring, anywhere on the screen; it goes back home when the thumb lifts */
-            _moveTouch = t; _moveOrigin = p;
+            /* the stick stays where it is drawn (like the fixed right stick). On it: tilt from its centre. Anywhere else on
+               the left side: tilt from where the thumb landed, shown on the drawn stick. */
+            _moveTouch = t; _moveOrigin = [self msNear:p to:_lHome r:g_stickR + 25] ? _lHome : p;
             _stickT0 = t.timestamp; _stickP0 = p; _stickMax = 0;
-            [CATransaction begin]; [CATransaction setDisableActions:YES];
-            [self msDrawStick:_stickBase knob:_stickKnob at:_moveOrigin offset:CGPointZero r:g_stickR];
-            [CATransaction commit];
             [self msLeftStick:p];
         } else if (!_lookTouch) {
             _lookTouch = t; _lookLast = p; _lookT = t.timestamp; _lookX = _lookY = 0;
@@ -6381,18 +6378,14 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
     _wasd = want;
 }
 - (void)msLeftStick:(CGPoint)p {
-    CGFloat R = g_stickR, dx = p.x - _moveOrigin.x, dy = p.y - _moveOrigin.y, len = hypot(dx, dy);
-    /* past the ring the centre comes along (like the camera stick and DK Bananza's pad): turning the other way answers at
-       once instead of after the thumb has travelled back to the ring. It goes home when the thumb lifts. */
-    if (len > R) { _moveOrigin.x = p.x - dx * R / len; _moveOrigin.y = p.y - dy * R / len; dx = p.x - _moveOrigin.x; dy = p.y - _moveOrigin.y; len = R; }
-    CGFloat k = 1;
+    CGFloat R = g_stickR, dx = p.x - _moveOrigin.x, dy = p.y - _moveOrigin.y, len = hypot(dx, dy), k = len > R ? R / len : 1;
     /* like DK Bananza's stick: a small dead zone (a resting thumb doesn't creep), full tilt at 80% of the ring */
     float sx = 0, sy = 0; CGFloat d = len * k, dz = R * 0.1, full = R * 0.8;
     if (d > dz) { CGFloat m = fmin((d - dz) / (full - dz), 1) / len; sx = dx * m; sy = -dy * m; }
     MSPadSetStick(g_pad.leftThumbstick, sx, sy);
     if (!g_pad) { float x = dx * k / R, y = -dy * k / R; [self msWASD:(y > 0.4) | (x < -0.4) << 1 | (y < -0.4) << 2 | (x > 0.4) << 3]; }
     [CATransaction begin]; [CATransaction setDisableActions:YES];
-    [self msDrawStick:_stickBase knob:_stickKnob at:_moveOrigin offset:CGPointMake(dx * k, dy * k) r:g_stickR];
+    [self msDrawStick:_stickBase knob:_stickKnob at:_lHome offset:CGPointMake(dx * k, dy * k) r:g_stickR];   /* the stick never moves */
     [CATransaction commit];
 }
 /* the fixed right stick (start screen "Right stick for the camera"): the same feel as the floating camera stick - small dead
