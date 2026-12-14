@@ -2328,9 +2328,13 @@ static void MSWriteStreamingIni(void) {
                                                       passes per city frame), heat haze and screen-space rain, skin
                                                       subsurface scattering - all drawn every frame */
                                                    @"LocalShadows", @"ScreenSpaceHeatHaze", @"ScreenSpaceRain", @"CharacterSubsurfaceScattering" ]];
-        [ini appendFormat:@"; Extra performance: %@\n[Developer/FeatureToggles]\n", trim > 1 ? @"Potato" : @"Lighter"];
+        /* 3 = Lowest: no sun shadows either - on Potato the cascade map (2048x2048) was still loaded + stored ~6 times a
+           frame (~190 MB of memory traffic, log 2026-12-14) */
+        if (trim > 2) [off addObject:@"CascadeShadows"];
+        NSString *tier = trim > 2 ? @"Lowest" : trim > 1 ? @"Potato" : @"Lighter";
+        [ini appendFormat:@"; Extra performance: %@\n[Developer/FeatureToggles]\n", tier];
         for (NSString *k in off) [ini appendFormat:@"%@ = false\n", k];
-        MSLogf(@"extra performance: %@ - off: %@", trim > 1 ? @"Potato" : @"Lighter", [off componentsJoinedByString:@", "]);
+        MSLogf(@"extra performance: %@ - off: %@", tier, [off componentsJoinedByString:@", "]);
     }
     /* Start screen "Fewer parked cars" (CyPortFewerCars, plist ParkedCars = share): the game parks a car on 80 % of its
        parking spots; fewer cars = less to stream in, draw and simulate while driving. Your Crowd Density (the game's
@@ -4492,7 +4496,11 @@ static void MSSmoothFrame(double tOut) {                 /* render thread, after
             /* both of the last two samples (one could catch a quiet moment: a 17 ms sample let a hot try through that failed) */
             double nowT = CACurrentMediaTime(), gms = fmax(g_gpuFrameMs, g_gpuPrevMs);
             BOOL fresh = g_gpuFrameMs > 0 && nowT - g_gpuFrameAt < 45 && g_gpuFramePace == step && g_gpuPrevMs > 0 && nowT - g_gpuPrevAt < 80 && g_gpuPrevPace == step;
-            BOOL skip = gate && (th >= NSProcessInfoThermalStateCritical || (th >= NSProcessInfoThermalStateSerious && (!fresh || gms > 800.0 / higher)));
+            /* any temperature: a fresh sample with the GPU busy 85%+ of the current step's frame time can't fit the
+               higher rate (log 2026-12-14: warm city, GPU 91-95% at 30 FPS, every 40 FPS try 60-100% late, each one a
+               stutter) - the GPU isn't clocked down for lack of work at that load, so the measure is fair */
+            BOOL gpuBound = fresh && gms * step / 1000.0 > 0.85 && gms > 800.0 / higher;
+            BOOL skip = gate && (th >= NSProcessInfoThermalStateCritical || (th >= NSProcessInfoThermalStateSerious && (!fresh || gms > 800.0 / higher)) || gpuBound);
             size_t memLeft = g_memAvail;
             if (!skip && memLeft && memLeft < ((size_t)512 << 20)) {
                 probeAt = tOut + 30;
@@ -7145,6 +7153,11 @@ static void MSRPAtt(MTLRenderPassAttachmentDescriptor *a, NSMutableString *key) 
     BOOL ld = a.loadAction == MTLLoadActionLoad, st = a.storeAction == MTLStoreActionStore || a.storeAction == MTLStoreActionStoreAndMultisampleResolve;
     if (ld) { g_rpLoads++; g_rpBytes += b; } if (st) { g_rpStores++; g_rpBytes += b; }
     if (ld || st) [key appendFormat:@"%s%lux%lu:%s%s ", key.length ? "" : "", (unsigned long)t.width, (unsigned long)t.height, ld ? "L" : "", st ? "S" : ""];
+    /* small targets (the ~25 64x64 store-only passes a city frame, origin unknown): their pixel format, type, slices
+       and the engine's label if it set one */
+    if ((ld || st) && t.width <= 128 && t.height <= 128)
+        [key appendFormat:@"[fmt %lu type %lu x%lu%@] ", (unsigned long)t.pixelFormat, (unsigned long)t.textureType, (unsigned long)MAX(t.arrayLength, t.depth),
+                          t.label.length ? [@" " stringByAppendingString:[t.label substringToIndex:MIN(t.label.length, (NSUInteger)24)]] : @""];
 }
 static id ms_cbRenderEnc(id self, SEL c, MTLRenderPassDescriptor *d) {
     if (g_gpuSampling && d) {
