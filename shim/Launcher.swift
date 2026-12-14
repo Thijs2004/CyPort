@@ -76,7 +76,7 @@ final class MSPadPoller {
 /// what the controller can stand on, in the order it is on the screen
 private enum LFocus: Hashable {
     case mods, resolution, overlay, smoothPacing, gameThread, lowLatency, frameGen, memoryHeadroom, graphicsTrim, fewerCars, lighterTextures, phoneRumble, vibration, triggers, kbm
-    case touchStyle, rightStick, lookMode, touchHaptics, silentSound, mixAudio, sensitivity, mouseSpeed, restore, cloudStore, cloudAction, signOut, importSaves, shortSavePath
+    case touchStyle, rightStick, touchHaptics, silentSound, mixAudio, sensitivity, mouseSpeed, restore, cloudStore, cloudAction, signOut, importSaves, shortSavePath
     case play, update
 }
 
@@ -202,7 +202,7 @@ private final class LauncherModel: ObservableObject {
 
     var rows: [LFocus] {
         var r: [LFocus] = [.mods, .resolution, .overlay, .smoothPacing, .gameThread, .lowLatency, .frameGen, .memoryHeadroom, .graphicsTrim, .fewerCars, .lighterTextures, .phoneRumble,
-                           .vibration, .triggers, .kbm, .lookMode, .touchStyle, .rightStick, .touchHaptics, .silentSound, .mixAudio, .sensitivity, .mouseSpeed, .restore, .cloudStore, .cloudAction]
+                           .vibration, .triggers, .kbm, .touchStyle, .rightStick, .touchHaptics, .silentSound, .mixAudio, .sensitivity, .mouseSpeed, .restore, .cloudStore, .cloudAction]
         if cloudOn && !syncing { r.append(.signOut) }
         return r + [.importSaves] + (Self.inLiveContainer ? [.shortSavePath] : []) + [.play, .update]
     }
@@ -300,8 +300,6 @@ private struct LauncherView: View {
     @AppStorage("CyPortAdaptiveTriggers") private var adaptiveTriggers = true
     /// read by the shim (MSPadOnly): with a controller connected the game gets no touch, mouse or keyboard input
     @AppStorage("CyPortKBMWithController") private var kbmWithController = false
-    /// read by the shim (MSLookMode): 2 = floating right stick (like DK Bananza / Mario Kart World), 1 = swipe
-    @AppStorage("CyPortLookMode") private var lookMode = 0
     /// read by the shim (MSTouchClassic): 0 = Cyberpunk look (HUD icons, layouts that switch on foot / gun / car), 1 = Classic
     /// (the round labelled buttons and the one layout of CyPort 1.7)
     @AppStorage("CyPortTouchStyle") private var touchStyle = 0
@@ -361,8 +359,6 @@ private struct LauncherView: View {
         case .mixAudio: flip($mixAudio)
         case .touchStyle: touchStyle = k == .a ? 1 - touchStyle : (k == .right ? 1 : 0)                  // Cyberpunk (0) is on the left
         case .rightStick: flip($rightStick)
-        case .lookMode:                                                       // on screen: Drag (0), Stick (2)
-            lookMode = k == .a ? (lookMode == 0 ? 2 : 0) : (k == .right ? 2 : 0)
         case .sensitivity:
             guard k != .a else { return }
             let step = (rep ? 0.1 : 0.05) * (k == .right ? 1 : -1)
@@ -383,7 +379,7 @@ private struct LauncherView: View {
         model.overlay = 1
         smoothPacing = true; gameThread = true; lowLatency = false; appleFrameGen = false
         vibration = true; adaptiveTriggers = true; kbmWithController = false; phoneRumble = true; memoryHeadroom = UserDefaults.standard.bool(forKey: "CyPortHeadroomAuto"); graphicsTrim = 0; fewerCars = false; lighterTextures = false
-        lookMode = 0; touchStyle = 0; rightStick = false; touchHaptics = true; lookSensitivity = 1.5; mouseSpeed = 1
+        touchStyle = 0; rightStick = false; touchHaptics = true; lookSensitivity = 1.5; mouseSpeed = 1
         silentModeSound = true; mixAudio = false; shortSavePath = true
         let d = UserDefaults.standard
         for k in d.dictionaryRepresentation().keys where k.hasPrefix("CyPortTouchLayout-") { d.removeObject(forKey: k) }
@@ -632,21 +628,6 @@ private struct LauncherView: View {
                               note: kbmWithController ? "Screen, mouse and keyboard still reach the game while a controller is connected." : "Off: with a controller connected, only the controller controls the game.")
 
                     VStack(alignment: .leading, spacing: 8) {
-                        Label("Touch camera", systemImage: "camera.viewfinder")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.7))
-                        Picker("Touch camera", selection: $lookMode) {
-                            Text("Drag").tag(0)
-                            Text("Stick").tag(2)
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(width: 300)
-                        .padFocus(on(.lookMode), radius: 9)
-                        Text(lookMode == 0 ? "Drag on the right side: the camera follows your finger directly, like other mobile shooters." : "Right side is a floating stick: hold to keep turning. Same feel at any frame rate.")
-                            .font(.caption).foregroundStyle(.white.opacity(0.5)).frame(width: 300, alignment: .leading)
-                    }
-                    .id(LFocus.lookMode)
-                    VStack(alignment: .leading, spacing: 8) {
                         Label("Touch controls look", systemImage: "gamecontroller")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.7))
@@ -662,7 +643,7 @@ private struct LauncherView: View {
                     }
                     .id(LFocus.touchStyle)
                     switchRow(.rightStick, "Right stick for the camera", icon: "circle.circle", isOn: $rightStick,
-                              note: rightStick ? "Only the fixed right thumbstick turns the camera (no dragging on the screen to look). In a car the stick goes away and the right side looks around again." : "Off: the right side of the screen is the camera (Touch camera above).")
+                              note: rightStick ? "Only the fixed right thumbstick turns the camera (no dragging on the screen to look). In a car the stick goes away and the right side looks around again." : "Off: drag on the right side of the screen to look around.")
                     switchRow(.touchHaptics, "Touch vibration", icon: "hand.tap", isOn: $touchHaptics,
                               note: touchHaptics ? "A short tap on each on-screen button press." : "Off: on-screen buttons are silent.")
                     switchRow(.silentSound, "Sound in silent mode", icon: "speaker.wave.2", isOn: $silentModeSound,

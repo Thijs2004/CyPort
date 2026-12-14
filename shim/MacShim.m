@@ -745,7 +745,7 @@ static int MSLookMode(void) {
     static int m = -1; if (m >= 0) return m;
     id v = MSConfig()[@"LookMode"];
     if ([v isEqual:@"mouse"] || [v isEqual:@"drag"]) m = 0; else if ([v isEqual:@"swipe"]) m = 1; else if ([v isEqual:@"stick"]) m = 2;
-    else { NSNumber *n = [NSUserDefaults.standardUserDefaults objectForKey:@"CyPortLookMode"]; m = n && n.intValue >= 0 && n.intValue <= 2 ? n.intValue : 0; }
+    else m = 0;                      /* the start screen has no camera choice any more: drag (the right stick switch is separate) */
     g_lookStick = m != 0;
     MSLogf(@"touch pad: camera = %@", m == 2 ? @"floating right stick" : m == 1 ? @"swipe" : @"drag (mouse look, resampled)");
     return m;
