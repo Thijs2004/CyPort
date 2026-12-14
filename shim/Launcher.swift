@@ -76,7 +76,7 @@ final class MSPadPoller {
 /// what the controller can stand on, in the order it is on the screen
 private enum LFocus: Hashable {
     case mods, resolution, overlay, smoothPacing, gameThread, lowLatency, frameGen, memoryHeadroom, graphicsTrim, fewerCars, lighterTextures, phoneRumble, vibration, triggers, kbm
-    case lookMode, touchHaptics, silentSound, mixAudio, sensitivity, mouseSpeed, restore, cloudStore, cloudAction, signOut, importSaves, shortSavePath
+    case touchStyle, rightStick, lookMode, touchHaptics, silentSound, mixAudio, sensitivity, mouseSpeed, restore, cloudStore, cloudAction, signOut, importSaves, shortSavePath
     case play, update
 }
 
@@ -202,7 +202,7 @@ private final class LauncherModel: ObservableObject {
 
     var rows: [LFocus] {
         var r: [LFocus] = [.mods, .resolution, .overlay, .smoothPacing, .gameThread, .lowLatency, .frameGen, .memoryHeadroom, .graphicsTrim, .fewerCars, .lighterTextures, .phoneRumble,
-                           .vibration, .triggers, .kbm, .lookMode, .touchHaptics, .silentSound, .mixAudio, .sensitivity, .mouseSpeed, .restore, .cloudStore, .cloudAction]
+                           .vibration, .triggers, .kbm, .lookMode, .touchStyle, .rightStick, .touchHaptics, .silentSound, .mixAudio, .sensitivity, .mouseSpeed, .restore, .cloudStore, .cloudAction]
         if cloudOn && !syncing { r.append(.signOut) }
         return r + [.importSaves] + (Self.inLiveContainer ? [.shortSavePath] : []) + [.play, .update]
     }
@@ -302,6 +302,11 @@ private struct LauncherView: View {
     @AppStorage("CyPortKBMWithController") private var kbmWithController = false
     /// read by the shim (MSLookMode): 2 = floating right stick (like DK Bananza / Mario Kart World), 1 = swipe
     @AppStorage("CyPortLookMode") private var lookMode = 2
+    /// read by the shim (MSTouchClassic): 0 = Cyberpunk look (HUD icons, layouts that switch on foot / gun / car), 1 = Classic
+    /// (the round labelled buttons and the one layout of CyPort 1.7)
+    @AppStorage("CyPortTouchStyle") private var touchStyle = 0
+    /// read by the shim (MSRightStickOn): a fixed right thumbstick for the camera; the rest of the right side still looks around
+    @AppStorage("CyPortRightStick") private var rightStick = false
     /// read by the shim (MSPadView msFeel): a short tap on each on-screen button press
     @AppStorage("CyPortTouchHaptics") private var touchHaptics = true
     /// read by the shim (MSAudioSessionSetup): game sound plays with the ring/silent switch on silent
@@ -354,6 +359,8 @@ private struct LauncherView: View {
         case .touchHaptics: flip($touchHaptics)
         case .silentSound: flip($silentModeSound)
         case .mixAudio: flip($mixAudio)
+        case .touchStyle: touchStyle = k == .a ? 1 - touchStyle : (k == .right ? 1 : 0)                  // Cyberpunk (0) is on the left
+        case .rightStick: flip($rightStick)
         case .lookMode: lookMode = k == .a ? (lookMode == 2 ? 1 : 2) : (k == .right ? 1 : 2)        // Stick (2) is on the left
         case .sensitivity:
             guard k != .a else { return }
@@ -375,7 +382,7 @@ private struct LauncherView: View {
         model.overlay = 1
         smoothPacing = true; gameThread = true; lowLatency = false; appleFrameGen = false
         vibration = true; adaptiveTriggers = true; kbmWithController = false; phoneRumble = true; memoryHeadroom = UserDefaults.standard.bool(forKey: "CyPortHeadroomAuto"); graphicsTrim = 0; fewerCars = false; lighterTextures = false
-        lookMode = 2; touchHaptics = true; lookSensitivity = 1.5; mouseSpeed = 1
+        lookMode = 2; touchStyle = 0; rightStick = false; touchHaptics = true; lookSensitivity = 1.5; mouseSpeed = 1
         silentModeSound = true; mixAudio = false; shortSavePath = true
         let d = UserDefaults.standard
         for k in d.dictionaryRepresentation().keys where k.hasPrefix("CyPortTouchLayout-") { d.removeObject(forKey: k) }
@@ -638,6 +645,23 @@ private struct LauncherView: View {
                             .font(.caption).foregroundStyle(.white.opacity(0.5)).frame(width: 300, alignment: .leading)
                     }
                     .id(LFocus.lookMode)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("Touch controls look", systemImage: "gamecontroller")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.7))
+                        Picker("Touch controls look", selection: $touchStyle) {
+                            Text("Cyberpunk").tag(0)
+                            Text("Classic").tag(1)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 300)
+                        .padFocus(on(.touchStyle), radius: 9)
+                        Text(touchStyle == 0 ? "Cyberpunk HUD buttons with the game's icons; the layout changes on foot, with a gun and in a car." : "The round labelled buttons of CyPort 1.7, one layout everywhere.")
+                            .font(.caption).foregroundStyle(.white.opacity(0.5)).frame(width: 300, alignment: .leading)
+                    }
+                    .id(LFocus.touchStyle)
+                    switchRow(.rightStick, "Right stick for the camera", icon: "circle.circle", isOn: $rightStick,
+                              note: rightStick ? "A fixed right thumbstick turns the camera (on foot; in a car the right side is for driving). The rest of the right side still looks around." : "Off: the right side of the screen is the camera (Touch camera above).")
                     switchRow(.touchHaptics, "Touch vibration", icon: "hand.tap", isOn: $touchHaptics,
                               note: touchHaptics ? "A short tap on each on-screen button press." : "Off: on-screen buttons are silent.")
                     switchRow(.silentSound, "Sound in silent mode", icon: "speaker.wave.2", isOn: $silentModeSound,

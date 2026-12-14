@@ -5699,6 +5699,23 @@ static void MSCyberIconsForLabel(NSString *l, int mode, NSString **sym1, NSStrin
     else if ([l isEqual:@"Enter"]) { *sym1 = @"return";                             *badge = @"ENT"; }
 }
 static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode);
+/* Classic look: the button's label in white, as CyPort 1.7 drew it (cached like the icons) */
+static UIImage *MSClassicLabel(MSCtl *c) {
+    static NSCache *cache; if (!cache) cache = [NSCache new];
+    CGFloat r = c.r; if (r < 4) return nil;
+    NSString *key = [NSString stringWithFormat:@"%@|%.2f", c.label, r];
+    UIImage *img = [cache objectForKey:key]; if (img) return img;
+    CGFloat fs = c.label.length > 2 ? 9 : r < 20 ? 11 : 14;
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat]; fmt.scale = MSPhoneScreen().scale; fmt.opaque = NO;
+    img = [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(2 * r, 2 * r) format:fmt] imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new]; ps.alignment = NSTextAlignmentCenter;
+        NSDictionary *a = @{ NSFontAttributeName: [UIFont systemFontOfSize:fs], NSForegroundColorAttributeName: UIColor.whiteColor, NSParagraphStyleAttributeName: ps };
+        CGSize ts = [c.label sizeWithAttributes:a];
+        [c.label drawInRect:CGRectMake(0, r - ts.height / 2, 2 * r, ts.height) withAttributes:a];
+    }];
+    [cache setObject:img forKey:key];
+    return img;
+}
 /* a press only swaps a ready image: rendering one (text, glyphs, glow) on every press and release ran on the thread that
    also drives the game loop - a small hitch per tap */
 static UIImage *MSCyberRenderIcon(MSCtl *c, BOOL on, BOOL sel, int mode) {
@@ -5783,6 +5800,9 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
     int _padMode; double _lastStatePoll;                               /* Auto-detected: On-Foot / Weapon / Car */
     BOOL _faceOff;                   /* car layout: A/B/X/Y are spread out, each its own button (no diamond) */
     UITouch *_shootTouch; CGPoint _shootLast, _shootStart; BOOL _shootAiming, _autoADS;   /* Auto-ADS + drag-to-aim on RT with weapon */
+    BOOL _classic;                   /* start screen "Touch controls look": Classic = CyPort 1.7's round labelled buttons, one layout */
+    BOOL _rStickOn, _selRStick;      /* start screen "Right stick for the camera": a fixed right thumbstick (and the editor picked it) */
+    CAShapeLayer *_fBase, *_fKnob; CGFloat _rR;                    /* that stick's own layers (the floating camera stick has _rBase) */
 }
 - (MSCtl *)msCtlLabeled:(NSString *)l { for (MSCtl *c in _ctls) if ([c.label isEqual:l]) return c; return nil; }
 /* CET overlay: is this control off the screen? "CET" exists once CET asked for it (MSOverlaySetToggleHandler). While
@@ -5868,22 +5888,35 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
         c.icon = [CALayer layer]; c.icon.contentsScale = MSPhoneScreen().scale; c.icon.contentsGravity = kCAGravityResizeAspect;
         [self.layer addSublayer:c.icon];
     }
+    {   /* start screen choices (plist TouchStyle = classic / cyberpunk, RightStick = YES / NO win) */
+        id st = MSConfig()[@"TouchStyle"], rs = MSConfig()[@"RightStick"];
+        _classic = [st isKindOfClass:NSString.class] ? [st isEqual:@"classic"] : MSPref(@"CyPortTouchStyle", 0) == 1;
+        _rStickOn = [rs respondsToSelector:@selector(boolValue)] ? [rs boolValue] : MSPref(@"CyPortRightStick", 0) != 0;
+        _rR = 52;
+        MSLogf(@"touch controls: %@ look, right stick %@", _classic ? @"classic" : @"Cyberpunk", _rStickOn ? @"on" : @"off");
+    }
     _stickBase = [CAShapeLayer layer]; _stickKnob = [CAShapeLayer layer];
     _rBase = [CAShapeLayer layer]; _rKnob = [CAShapeLayer layer];
-    for (CAShapeLayer *l in @[ _stickBase, _stickKnob, _rBase, _rKnob ]) [self.layer addSublayer:l];
-    for (CAShapeLayer *l in @[ _stickBase, _rBase ]) {
+    _fBase = [CAShapeLayer layer]; _fKnob = [CAShapeLayer layer];
+    for (CAShapeLayer *l in @[ _stickBase, _stickKnob, _rBase, _rKnob, _fBase, _fKnob ]) [self.layer addSublayer:l];
+    _fBase.hidden = _fKnob.hidden = YES;
+    for (CAShapeLayer *l in @[ _stickBase, _rBase, _fBase ]) {
         l.fillColor = [UIColor colorWithRed:0.03 green:0.06 blue:0.11 alpha:0.28].CGColor;
         l.strokeColor = [UIColor colorWithRed:0.0 green:0.94 blue:1.0 alpha:0.55].CGColor;
         l.lineWidth = 1.8; l.shadowColor = [UIColor colorWithRed:0.0 green:0.94 blue:1.0 alpha:1].CGColor;
         l.shadowOffset = CGSizeZero; l.shadowRadius = 4; l.shadowOpacity = 0.45;
     }
-    for (CAShapeLayer *l in @[ _stickKnob, _rKnob ]) {
+    for (CAShapeLayer *l in @[ _stickKnob, _rKnob, _fKnob ]) {
         l.fillColor = [UIColor colorWithRed:0.0 green:0.94 blue:1.0 alpha:0.22].CGColor;
         l.strokeColor = [UIColor colorWithRed:0.99 green:0.93 blue:0.04 alpha:0.90].CGColor;
         l.lineWidth = 1.8; l.shadowColor = [UIColor colorWithRed:0.99 green:0.93 blue:0.04 alpha:1].CGColor;
         l.shadowOffset = CGSizeZero; l.shadowRadius = 4; l.shadowOpacity = 0.55;
     }
-    if (!g_pad) { [_rBase removeFromSuperlayer]; [_rKnob removeFromSuperlayer]; _rHome = CGPointMake(-1000, -1000); }
+    if (_classic) {                  /* CyPort 1.7's sticks: plain white rings, no glow */
+        for (CAShapeLayer *l in @[ _stickBase, _rBase, _fBase ]) { l.fillColor = [UIColor colorWithWhite:1 alpha:0.10].CGColor; l.strokeColor = [UIColor colorWithWhite:1 alpha:0.4].CGColor; l.lineWidth = 1.5; l.shadowOpacity = 0; }
+        for (CAShapeLayer *l in @[ _stickKnob, _rKnob, _fKnob ]) { l.fillColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor; l.strokeColor = [UIColor colorWithWhite:1 alpha:0.6].CGColor; l.lineWidth = 1.5; l.shadowOpacity = 0; }
+    }
+    if (!g_pad) { [_rBase removeFromSuperlayer]; [_rKnob removeFromSuperlayer]; [_fBase removeFromSuperlayer]; [_fKnob removeFromSuperlayer]; _rHome = CGPointMake(-1000, -1000); _rStickOn = NO; }
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(msTick:)];
     _link.preferredFrameRateRange = CAFrameRateRangeMake(15, 30, 30);   /* runs on the game's thread: 30 Hz is plenty for the pad */
     [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
@@ -5916,7 +5949,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
         MSLogf(@"touch controls laid out for %.0fx%.0f pt (safe area T%.0f L%.0f B%.0f R%.0f%@)", S.width, S.height, in.top, in.left, in.bottom, in.right,
                sc.duoInner ? @", iPhone Duo inner screen" : @"");
         g_stickR = pp[MS_PAD_STICK].r > 0 ? pp[MS_PAD_STICK].r : 60;
-        _lHome = CGPointMake(pp[MS_PAD_STICK].x, pp[MS_PAD_STICK].y); _rHome = CGPointMake(-1000, -1000);   /* no right stick: swipe on the right half to look */
+        _lHome = CGPointMake(pp[MS_PAD_STICK].x, pp[MS_PAD_STICK].y); _rHome = CGPointMake(-1000, -1000);   /* no right stick on the Duo (its own layout): swipe on the right half to look */
         /* the A/B/X/Y diamond (msFaceAt) from where the layout put the four buttons */
         CGPoint a = CGPointMake(pp[MS_PAD_A].x, pp[MS_PAD_A].y), y = CGPointMake(pp[MS_PAD_Y].x, pp[MS_PAD_Y].y);
         _faceC = CGPointMake((pp[MS_PAD_A].x + pp[MS_PAD_B].x + pp[MS_PAD_X].x + pp[MS_PAD_Y].x) / 4, (pp[MS_PAD_A].y + pp[MS_PAD_B].y + pp[MS_PAD_X].y + pp[MS_PAD_Y].y) / 4);
@@ -5930,7 +5963,24 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
         };
         NSDictionary *mode;
         CGPoint off = CGPointMake(-1000, -1000);                          /* not in this mode */
-        if (_padMode == MSPadModeCarCombat) {
+        BOOL rs = _rStickOn && g_pad;
+        if (_classic) {
+            /* CyPort 1.7's layout; with the right stick the A/B/X/Y diamond moves up and the stick takes the corner */
+            mode = rs ? @{
+                @"A": @[ @(R - 70), @(H - 145), @25 ], @"B": @[ @(R - 25), @(H - 190), @25 ], @"X": @[ @(R - 115), @(H - 190), @25 ], @"Y": @[ @(R - 70), @(H - 235), @25 ],
+                @"RT": @[ @(R - 40), @(T + 40), @30 ], @"RB": @[ @(R - 115), @(T + 34), @24 ],
+                @"LT": @[ @(L + 40), @(T + 40), @30 ], @"LB": @[ @(L + 115), @(T + 34), @24 ],
+                @"L3": @[ @(L + 24), @(H - 24), @20 ], @"R3": @[ @(R - 215), @(H - 30), @20 ],
+                @"▲": @[ @(L + 190), @(T + 22), @16 ], @"▼": @[ @(L + 190), @(T + 86), @16 ], @"◀": @[ @(L + 158), @(T + 54), @16 ], @"▶": @[ @(L + 222), @(T + 54), @16 ],
+            } : @{
+                @"A": @[ @(R - 85), @(H - 40), @27 ],  @"B": @[ @(R - 35), @(H - 90), @27 ],  @"X": @[ @(R - 135), @(H - 90), @27 ], @"Y": @[ @(R - 85), @(H - 140), @27 ],
+                @"RT": @[ @(R - 40), @(T + 40), @30 ], @"RB": @[ @(R - 115), @(T + 34), @24 ],
+                @"LT": @[ @(L + 40), @(T + 40), @30 ], @"LB": @[ @(L + 115), @(T + 34), @24 ],
+                @"L3": @[ @(L + 24), @(H - 24), @20 ], @"R3": @[ @(R - 170), @(H - 22), @20 ],
+                @"▲": @[ @(L + 190), @(T + 22), @16 ], @"▼": @[ @(L + 190), @(T + 86), @16 ], @"◀": @[ @(L + 158), @(T + 54), @16 ], @"▶": @[ @(L + 222), @(T + 54), @16 ],
+            };
+            _rHome = rs ? CGPointMake(R - 120, H - 75) : off;
+        } else if (_padMode == MSPadModeCarCombat) {
             /* driver combat: still GAS / BRAKE in the corner; FIRE (RB) big above them for the right thumb, AIM (LB)
                and RELOAD (X) next to it, STOW (B) puts the weapon away */
             mode = @{
@@ -5956,7 +6006,16 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
             /* on foot / gun: A/B/X/Y diamond under the right thumb, the attack button (RT: FIRE with a gun, big) next to it
                where the thumb rests, LT (ADS / block) and the gadget above; scan and the d-pad on the left */
             BOOL gun = _padMode == MSPadModeGun;
-            mode = @{
+            /* with the right stick: the stick sits where the right thumb rests, the diamond above it, FIRE (RT) left of
+               it within the thumb's reach (drag-to-aim from it still works), LT above FIRE */
+            if (rs) mode = @{
+                @"A": @[ @(R - 75), @(H - 165), @23 ], @"B": @[ @(R - 35), @(H - 205), @23 ], @"X": @[ @(R - 115), @(H - 205), @23 ], @"Y": @[ @(R - 75), @(H - 245), @23 ],
+                @"RT": @[ @(R - 222), @(H - 150), gun ? @38 : @32 ], @"LT": @[ @(R - 178), @(H - 240), gun ? @28 : @25 ],
+                @"RB": @[ @(R - 30), @(H - 288), @21 ], @"R3": @[ @(R - 235), @(H - 36), @20 ],
+                @"LB": @[ @(L + 40), @(T + 40), @24 ], @"L3": @[ @(L + 24), @(H - 24), @20 ],
+                @"▲": @[ @(L + 150), @(T + 22), @16 ], @"▼": @[ @(L + 150), @(T + 86), @16 ], @"◀": @[ @(L + 118), @(T + 54), @16 ], @"▶": @[ @(L + 182), @(T + 54), @16 ],
+            };
+            else mode = @{
                 @"A": @[ @(R - 82), @(H - 40), @26 ], @"B": @[ @(R - 34), @(H - 86), @26 ], @"X": @[ @(R - 130), @(H - 86), @26 ], @"Y": @[ @(R - 82), @(H - 132), @26 ],
                 @"RT": @[ @(R - 205), @(H - 118), gun ? @40 : @32 ], @"LT": @[ @(R - 150), @(H - 208), gun ? @30 : @26 ],
                 @"RB": @[ @(R - 50), @(H - 196), @22 ], @"R3": @[ @(R - 262), @(H - 36), @20 ],
@@ -5965,7 +6024,11 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
             };
         }
         NSMutableDictionary *pm = [common mutableCopy]; [pm addEntriesFromDictionary:mode]; pos = pm;
-        _lHome = CGPointMake(L + 115, H - 105); _rHome = CGPointMake(-1000, -1000);   /* no fixed right stick: the right side is the camera */
+        _lHome = CGPointMake(L + 115, H - 105);
+        /* the fixed right stick (start screen "Right stick for the camera"): on foot / with a gun; in a car the right side
+           is GAS / BRAKE, so the camera is the swipe area there. Off: the right side is the camera. */
+        if (!_classic) _rHome = rs && (_padMode == MSPadModeFoot || _padMode == MSPadModeGun) ? CGPointMake(R - 115, H - 80) : off;
+        _rR = 52;
         _faceC = CGPointMake(R - 82, H - 86); _faceGap = 46; _faceR = 26;               /* the A/B/X/Y diamond's centre (see pos) */
         g_stickR = 60;
     }
@@ -5981,6 +6044,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
             NSArray *v = saved[k]; if (![v isKindOfClass:NSArray.class] || v.count != 3) continue;
             CGPoint q = CGPointMake([v[0] doubleValue] * S.width, [v[1] doubleValue] * S.height); double r = [v[2] doubleValue];
             if ([k isEqual:@"stick"]) { _lHome = q; g_stickR = fmax(30, fmin(r, 110)); }
+            else if ([k isEqual:@"rstick"]) { if (_rHome.x > -500) { _rHome = q; _rR = fmax(30, fmin(r, 110)); } }
             else if (m[k] && ![tools containsObject:k]) m[k] = @[ @(q.x), @(q.y), @(fmax(12, fmin(r, 60))) ];
         }
         pos = m;
@@ -6001,9 +6065,17 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
     }
     [self msDrawStick:_stickBase knob:_stickKnob at:_lHome offset:CGPointZero r:g_stickR];
     _rBase.hidden = _rKnob.hidden = YES;
+    if (_rHome.x > -500) [self msDrawStick:_fBase knob:_fKnob at:_rHome offset:CGPointZero r:_rR];
+    else { if (_rTouch) { _rTouch = nil; MSPadSetStick(g_pad.rightThumbstick, 0, 0); } _fBase.hidden = _fKnob.hidden = YES; }
     [CATransaction commit];
 }
 - (void)msPlace:(MSCtl *)c {
+    if (_classic) {                  /* CyPort 1.7: a plain circle with its label */
+        c.shape.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(c.center.x - c.r, c.center.y - c.r, 2 * c.r, 2 * c.r)].CGPath;
+        c.shape.shadowPath = NULL; c.accent.path = NULL;
+        c.icon.frame = CGRectMake(c.center.x - c.r, c.center.y - c.r, 2 * c.r, 2 * c.r);
+        [self msPaint:c]; return;
+    }
     CGPathRef frame = MSCyberFramePath(c.center, c.r).CGPath;
     c.shape.path = frame; c.shape.shadowPath = frame;
     c.accent.path = MSCyberAccentPath(c.center, c.r).CGPath;
@@ -6015,15 +6087,20 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
    Idea from aledemo82's touch control editor (PR #12). */
 - (NSString *)msLayoutKey {                     /* one saved layout per mode (the old mode-less key is not read any more) */
     CGSize S = self.bounds.size;
-    NSString *m = _padMode == MSPadModeCarCombat ? @"carcombat-" : _padMode == MSPadModeCar ? @"car-" : _padMode == MSPadModeGun ? @"gun-" : @"foot-";
-    return [NSString stringWithFormat:@"CyPortTouchLayout-%@%.0fx%.0f", m, S.width, S.height];
+    NSString *m = _classic ? @"classic-" : _padMode == MSPadModeCarCombat ? @"carcombat-" : _padMode == MSPadModeCar ? @"car-" : _padMode == MSPadModeGun ? @"gun-" : @"foot-";
+    /* each look and right-stick choice keeps its own edited layouts (one made for the other places things differently) */
+    return [NSString stringWithFormat:@"CyPortTouchLayout-%@%@%.0fx%.0f", _rStickOn && g_pad && !MSIsDuo() ? @"rs-" : @"", m, S.width, S.height];
+}
+- (UIColor *)msStickStroke:(BOOL)sel {       /* a stick ring's outline: picked in the editor, or as the look draws it */
+    if (sel) return [UIColor colorWithRed:0.99 green:0.93 blue:0.04 alpha:1];
+    return _classic ? [UIColor colorWithWhite:1 alpha:0.4] : [UIColor colorWithRed:0.0 green:0.94 blue:1.0 alpha:0.55];
 }
 - (void)msSetEditing:(BOOL)on {
     if (on) [self msReleaseAll];
-    _editing = on; _sel = nil; _selStick = NO; _dragT = nil;
+    _editing = on; _sel = nil; _selStick = _selRStick = NO; _dragT = nil;
     [CATransaction begin]; [CATransaction setDisableActions:YES];
     for (MSCtl *x in _ctls) [self msPaint:x];
-    _stickBase.strokeColor = [UIColor colorWithRed:0.0 green:0.94 blue:1.0 alpha:0.55].CGColor;
+    _stickBase.strokeColor = _fBase.strokeColor = [self msStickStroke:NO].CGColor;
     [CATransaction commit];
     MSLogf(@"touch controls: layout editor %@", on ? @"open" : @"closed");
 }
@@ -6032,6 +6109,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     for (MSCtl *c in _ctls) if (c.kind != MSCtlTool) d[c.label] = @[ @(c.center.x / S.width), @(c.center.y / S.height), @(c.r) ];
     d[@"stick"] = @[ @(_lHome.x / S.width), @(_lHome.y / S.height), @(g_stickR) ];
+    if (_rHome.x > -500) d[@"rstick"] = @[ @(_rHome.x / S.width), @(_rHome.y / S.height), @(_rR) ];
     [NSUserDefaults.standardUserDefaults setObject:d forKey:[self msLayoutKey]];
     MSLogf(@"touch controls: layout saved for %.0fx%.0f pt", S.width, S.height);
 }
@@ -6045,27 +6123,30 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
                 if ([c.label isEqual:@"✓"]) { [self msSaveLayout]; [self msSetEditing:NO]; _force = YES; [self msLayout]; return; }
                 if ([c.label isEqual:@"↺"]) {
                     [NSUserDefaults.standardUserDefaults removeObjectForKey:[self msLayoutKey]];
-                    _sel = nil; _selStick = NO; _force = YES; [self msLayout]; MSLogf(@"touch controls: default layout"); continue;
+                    _sel = nil; _selStick = _selRStick = NO; _force = YES; [self msLayout]; MSLogf(@"touch controls: default layout"); continue;
                 }
                 double k = [c.label isEqual:@"+"] ? 1.12 : 1 / 1.12;
                 [CATransaction begin]; [CATransaction setDisableActions:YES];
                 if (_selStick) { g_stickR = fmax(30, fmin(g_stickR * k, 110)); [self msDrawStick:_stickBase knob:_stickKnob at:_lHome offset:CGPointZero r:g_stickR]; }
+                else if (_selRStick) { _rR = fmax(30, fmin(_rR * k, 110)); [self msDrawStick:_fBase knob:_fKnob at:_rHome offset:CGPointZero r:_rR]; }
                 else if (_sel) { _sel.r = fmax(12, fmin(_sel.r * k, 60)); [self msPlace:_sel]; }
                 [CATransaction commit];
                 continue;
             }
-            MSCtl *old = _sel; _sel = nil; _selStick = NO;
+            MSCtl *old = _sel; _sel = nil; _selStick = _selRStick = NO;
             if (c) { _sel = c; _dragOff = CGPointMake(c.center.x - p.x, c.center.y - p.y); }
             else if ([self msNear:p to:_lHome r:g_stickR + 10]) { _selStick = YES; _dragOff = CGPointMake(_lHome.x - p.x, _lHome.y - p.y); }
-            if (_sel || _selStick) _dragT = t;
+            else if (_rHome.x > -500 && [self msNear:p to:_rHome r:_rR + 10]) { _selRStick = YES; _dragOff = CGPointMake(_rHome.x - p.x, _rHome.y - p.y); }
+            if (_sel || _selStick || _selRStick) _dragT = t;
             [CATransaction begin]; [CATransaction setDisableActions:YES];
             if (old) [self msPaint:old]; if (_sel) [self msPaint:_sel];
-            _stickBase.strokeColor = (_selStick ? [UIColor colorWithRed:0.99 green:0.93 blue:0.04 alpha:1] : [UIColor colorWithRed:0.0 green:0.94 blue:1.0 alpha:0.55]).CGColor;
+            _stickBase.strokeColor = [self msStickStroke:_selStick].CGColor; _fBase.strokeColor = [self msStickStroke:_selRStick].CGColor;
             [CATransaction commit];
         } else if (t == _dragT) {
             CGSize S = self.bounds.size; CGPoint q = CGPointMake(fmax(0, fmin(p.x + _dragOff.x, S.width)), fmax(0, fmin(p.y + _dragOff.y, S.height)));
             [CATransaction begin]; [CATransaction setDisableActions:YES];
             if (_selStick) { _lHome = q; [self msDrawStick:_stickBase knob:_stickKnob at:_lHome offset:CGPointZero r:g_stickR]; }
+            else if (_selRStick) { _rHome = q; [self msDrawStick:_fBase knob:_fKnob at:_rHome offset:CGPointZero r:_rR]; }
             else if (_sel) { _sel.center = q; [self msPlace:_sel]; }
             [CATransaction commit];
             if (ph == 2) _dragT = nil;
@@ -6076,7 +6157,13 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
     /* The paths are built once per size around (0,0) and the layers only move (position): rebuilding both paths on every
        finger move, with glow shadows and no shadowPath, had iOS's render server work out the shadows again each frame -
        GPU time the game was short of, and the sticks trailed the thumb. Callers disable implicit animations. */
-    if ([[b valueForKey:@"msR"] doubleValue] != r) {
+    double cacheKey = r + (_classic ? 10000 : 0);
+    if ([[b valueForKey:@"msR"] doubleValue] != cacheKey && _classic) {     /* CyPort 1.7: plain circles */
+        b.bounds = CGRectZero; b.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(-r, -r, 2 * r, 2 * r)].CGPath; b.shadowPath = NULL;
+        CGFloat kr = r * 0.45; k.bounds = CGRectZero; k.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(-kr, -kr, 2 * kr, 2 * kr)].CGPath; k.shadowPath = NULL;
+        [b setValue:@(cacheKey) forKey:@"msR"];
+    }
+    if ([[b valueForKey:@"msR"] doubleValue] != cacheKey) {
         /* Cyberpunk tactical HUD reticle base: chamfered octagon + 4 cardinal ticks */
         UIBezierPath *bp = MSCyberFramePath(CGPointZero, r);
         CGFloat s = r * 0.94, tk = fmax(5.0, r * 0.16);
@@ -6091,7 +6178,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
         [kpth moveToPoint:CGPointMake(-ch, 0)]; [kpth addLineToPoint:CGPointMake(ch, 0)];
         [kpth moveToPoint:CGPointMake(0, -ch)]; [kpth addLineToPoint:CGPointMake(0, ch)];
         k.bounds = CGRectZero; k.path = kpth.CGPath; k.shadowPath = MSCyberFramePath(CGPointZero, kr).CGPath;
-        [b setValue:@(r) forKey:@"msR"];
+        [b setValue:@(cacheKey) forKey:@"msR"];
     }
     if (!CGPointEqualToPoint(b.position, p)) b.position = p;
     k.position = CGPointMake(p.x + o.x, p.y + o.y);
@@ -6106,6 +6193,16 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
     [CATransaction commit];
 }
 - (void)msPaintNow:(MSCtl *)c {
+    if (_classic) {                  /* CyPort 1.7's look */
+        BOOL on = c.touch != nil, hide = [self msCtlHidden:c];
+        c.shape.hidden = c.icon.hidden = hide; c.accent.hidden = YES;
+        c.shape.fillColor = [UIColor colorWithWhite:1 alpha:on ? 0.45 : c.kind == MSCtlTool ? 0.3 : 0.12].CGColor;
+        c.shape.strokeColor = (c == _sel ? [UIColor colorWithRed:0.99 green:0.93 blue:0.04 alpha:1] : [UIColor colorWithWhite:1 alpha:_editing ? 0.8 : 0.4]).CGColor;
+        c.shape.lineWidth = c == _sel ? 3 : 1.5; c.shape.shadowOpacity = 0;
+        if (c.renderedR != c.r || c.renderedState != 0x100) { c.icon.contents = (__bridge id)MSClassicLabel(c).CGImage; c.renderedR = c.r; c.renderedState = 0x100; }
+        if (c.kind == MSCtlToggle) c.shape.opacity = c.icon.opacity = _hiddenByUser ? 0.4 : 1;
+        return;
+    }
     BOOL on = c.touch != nil || ([c.label isEqual:@"LT"] && _autoADS);
     BOOL sel = (c == _sel), hide = [self msCtlHidden:c];
     c.shape.hidden = c.accent.hidden = c.icon.hidden = hide;
@@ -6151,7 +6248,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
     if (_hiddenByUser) return nil;
     /* the drawn sticks always work (the game doesn't reliably lock the pointer or hide the cursor in gameplay); a quick
        tap on one in a menu is passed on to the game as a click, so menu items under them stay usable */
-    if ([self msNear:p to:_lHome r:85] || [self msNear:p to:_rHome r:80]) return self;
+    if ([self msNear:p to:_lHome r:85] || [self msNear:p to:_rHome r:_rR + 25]) return self;
     return g_pointerLocked ? self : nil;
 }
 - (void)msSyncDpad {
@@ -6194,6 +6291,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
             _hiddenByUser = !_hiddenByUser; [CATransaction begin]; [CATransaction setDisableActions:YES];
             for (MSCtl *x in _ctls) [self msPaint:x];
             _stickBase.hidden = _stickKnob.hidden = _rBase.hidden = _rKnob.hidden = _hiddenByUser;
+            _fBase.hidden = _fKnob.hidden = _hiddenByUser || _rHome.x < -500;
             [CATransaction commit]; continue;
         }
         if ((!c || [self msIsFace:c]) && [self msInFace:p]) { [self msFaceTouch:t to:[self msFaceAt:p]]; continue; }
@@ -6208,7 +6306,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
             }
             [self msPaint:c]; [self msFeel]; continue;
         }
-        if (!_rTouch && [self msNear:p to:_rHome r:80]) { _rTouch = t; _stickT0 = t.timestamp; _stickP0 = p; _stickMax = 0; [self msRightStick:p]; continue; }
+        if (!_rTouch && [self msNear:p to:_rHome r:_rR + 25]) { _rTouch = t; _stickT0 = t.timestamp; _stickP0 = p; _stickMax = 0; [self msRightStick:p]; continue; }
         if (p.x < self.bounds.size.width * 0.45) {
             if (_moveTouch) continue;
             _moveTouch = t; _moveOrigin = [self msNear:p to:_lHome r:85] ? _lHome : p;   /* on the stick: centred; elsewhere: it follows the thumb */
@@ -6293,11 +6391,17 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
     [self msDrawStick:_stickBase knob:_stickKnob at:_moveOrigin offset:CGPointMake(dx * k, dy * k) r:g_stickR];
     [CATransaction commit];
 }
+/* the fixed right stick (start screen "Right stick for the camera"): the same feel as the floating camera stick - small dead
+   zone, response curve (LookStickCurve), Look sensitivity shortens the throw - but it stays where it is drawn */
 - (void)msRightStick:(CGPoint)p {
-    CGFloat dx = p.x - _rHome.x, dy = p.y - _rHome.y, len = hypot(dx, dy), k = len > 55 ? 55 / len : 1;
-    MSPadSetStick(g_pad.rightThumbstick, dx * k / 55, -dy * k / 55);
+    CGFloat R = _rR, dx = p.x - _rHome.x, dy = p.y - _rHome.y, len = hypot(dx, dy), k = len > R ? R / len : 1, d = len * k;
+    static double curve = -1; if (curve < 0) { curve = MSCfgD(@"LookStickCurve", 0.7); if (curve < 0.3) curve = 0.3; if (curve > 1.5) curve = 1.5; }
+    double full = R * 0.85 * 1.5 / MSLookSensitivity(); if (full > R) full = R; if (full < 12) full = 12;
+    CGFloat dz = R * 0.07; float x = 0, y = 0;
+    if (d > dz) { CGFloat t = fmin((d - dz) / (full - dz), 1), m = pow(t, curve) / len; x = dx * m; y = -dy * m; }
+    MSPadSetStick(g_pad.rightThumbstick, x, y);
     [CATransaction begin]; [CATransaction setDisableActions:YES];
-    [self msDrawStick:_rBase knob:_rKnob at:_rHome offset:CGPointMake(dx * k, dy * k) r:55];
+    [self msDrawStick:_fBase knob:_fKnob at:_rHome offset:CGPointMake(dx * k, dy * k) r:R];
     [CATransaction commit];
 }
 - (void)msRelease:(MSCtl *)c {
@@ -6342,7 +6446,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
         } else if (t == _rTouch) {
             _rTouch = nil; MSPadSetStick(g_pad.rightThumbstick, 0, 0);
             [CATransaction begin]; [CATransaction setDisableActions:YES];
-            [self msDrawStick:_rBase knob:_rKnob at:_rHome offset:CGPointZero r:55];
+            if (_rHome.x > -500) [self msDrawStick:_fBase knob:_fKnob at:_rHome offset:CGPointZero r:_rR];
             [CATransaction commit];
         } else if (t == _lookTouch) {
             _lookTouch = nil; _lookX = _lookY = 0; g_lookFingerAt = 0;   /* swipe: the stick eases back in MSLookFlushStick */
@@ -6363,6 +6467,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
             [CATransaction begin]; [CATransaction setDisableActions:YES];
             for (MSCtl *x in _ctls) [self msPaint:x];
             _stickBase.hidden = _stickKnob.hidden = _hiddenByUser || _ovOnly; if (_ovOnly) _rBase.hidden = _rKnob.hidden = YES;
+            _fBase.hidden = _fKnob.hidden = _hiddenByUser || _ovOnly || _rHome.x < -500;
             [CATransaction commit];
         }
         want = want || only;
@@ -6372,15 +6477,15 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
     [self msLayout];
     float op = (g_pointerLocked || g_cursorHidden || _moveTouch || _rTouch || _lookTouch) ? 1 : 0.35;    /* sticks dimmed in menus */
     if (_stickBase.opacity != op) { [CATransaction begin]; [CATransaction setDisableActions:YES];
-        _stickBase.opacity = _stickKnob.opacity = _rBase.opacity = _rKnob.opacity = op; [CATransaction commit]; }
+        _stickBase.opacity = _stickKnob.opacity = _rBase.opacity = _rKnob.opacity = _fBase.opacity = _fKnob.opacity = op; [CATransaction commit]; }
     /* camera look is driven from touchesMoved; here it only stops when the finger rests */
     double now = CACurrentMediaTime();
     /* Poll REDengine player state on the game thread (~6.5 Hz) to auto-switch Car / Weapon / On-Foot controls */
-    if (now - _lastStatePoll > 0.15 && !atomic_exchange(&g_statePollBusy, 1)) {
+    if (!_classic && now - _lastStatePoll > 0.15 && !atomic_exchange(&g_statePollBusy, 1)) {
         _lastStatePoll = now;
         MSGameAsync(^{ MSPollPlayerState(); });
     }
-    int am = atomic_load(&g_autoPadMode);
+    int am = _classic ? MSPadModeFoot : atomic_load(&g_autoPadMode);     /* Classic: one layout, no Auto-ADS (as in 1.7) */
     if (am != _padMode) {
         _padMode = am;
         if (am != MSPadModeGun && _autoADS) {
