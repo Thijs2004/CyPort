@@ -572,6 +572,52 @@ static UIPointerInteraction *g_pointerIx;        /* the game view's: asked again
 - (void)viewDidLayoutSubviews { [super viewDidLayoutSubviews]; if (g_gameWin) MSMainAsync(^{ MSTVRoute(); }); }
 - (void)viewSafeAreaInsetsDidChange { [super viewSafeAreaInsetsDidChange]; if (g_gameWin) MSMainAsync(^{ MSTVRoute(); }); }
 @end
+/* Inside LiveContainer the scene's key window belongs to LiveContainer, and UIKit asks ITS root view controller whether
+   the pointer is locked (and about the home indicator / screen-edge gestures) - never CyPort's MSRootVC. So the mouse
+   stayed a pointer that stops at the screen edges: no 360-degree turns, and the game's cursor drifted from the real one
+   (issue #37, DerickCreations' PointerLockFix tweak showed where). In LiveContainer, a window's root view controller that
+   isn't CyPort's answers these with the game window's MSRootVC, and UIKit is asked again when the game window appears
+   (0.5, 1.5 and 4 s later - LiveContainer's window can become key after ours) and whenever the lock changes. */
+static UIWindow *g_tvWin;                         /* the TV / external screen window (defined with the TV code) */
+static __weak UIViewController *g_gameRootVC;
+static IMP g_oPrefLocked, g_oPrefHome, g_oPrefEdges;
+static UIViewController *MSLCAnswerer(UIViewController *vc) {
+    UIViewController *g = g_gameRootVC;
+    if (!g || vc == g || [vc isKindOfClass:MSRootVC.class] || !g.viewIfLoaded.window) return nil;
+    UIWindow *w = vc.viewIfLoaded.window;
+    return w && w.rootViewController == vc ? g : nil;
+}
+static BOOL ms_lcPrefLocked(UIViewController *self, SEL c) { UIViewController *g = MSLCAnswerer(self); return g ? g.prefersPointerLocked : ((BOOL (*)(id, SEL))g_oPrefLocked)(self, c); }
+static BOOL ms_lcPrefHome(UIViewController *self, SEL c) { UIViewController *g = MSLCAnswerer(self); return g ? YES : ((BOOL (*)(id, SEL))g_oPrefHome)(self, c); }
+static UIRectEdge ms_lcPrefEdges(UIViewController *self, SEL c) { UIViewController *g = MSLCAnswerer(self); return g ? UIRectEdgeAll : ((UIRectEdge (*)(id, SEL))g_oPrefEdges)(self, c); }
+static void MSPointerLockAskAgain(void) {                     /* main thread */
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+        if (![sc isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)sc).windows) {
+            UIViewController *r = w.rootViewController; if (!r) continue;
+            [r setNeedsUpdateOfPrefersPointerLocked];
+            if (g_oPrefLocked) { [r setNeedsUpdateOfHomeIndicatorAutoHidden]; [r setNeedsUpdateOfScreenEdgesDeferringSystemGestures]; }
+        }
+    }
+}
+static void MSLCPointerLockInstall(void) {
+    static BOOL done; if (done) return; done = YES;
+    if (!MSIsLiveContainer() || [MSConfig()[@"LCPointerLock"] isEqual:@NO]) return;
+    Class vc = UIViewController.class;
+    g_oPrefLocked = method_setImplementation(class_getInstanceMethod(vc, @selector(prefersPointerLocked)), (IMP)ms_lcPrefLocked);
+    g_oPrefHome = method_setImplementation(class_getInstanceMethod(vc, @selector(prefersHomeIndicatorAutoHidden)), (IMP)ms_lcPrefHome);
+    g_oPrefEdges = method_setImplementation(class_getInstanceMethod(vc, @selector(preferredScreenEdgesDeferringSystemGestures)), (IMP)ms_lcPrefEdges);
+    MSLogf(@"LiveContainer: pointer lock, home indicator and edge gestures answered by the game window");
+}
+@implementation MSRootVC (Appear)
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (self.view.window == g_tvWin) return;
+    g_gameRootVC = self; MSLCPointerLockInstall();
+    for (NSNumber *t in @[ @0.0, @0.5, @1.5, @4.0 ])
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ MSPointerLockAskAgain(); [g_pointerIx invalidate]; });
+}
+@end
 void MacShimLogC(const char *what, const char *detail) { MSLogf(@"%s: %s", what, detail); }   /* for MacShimC.c */
 void MacShimSetPointerLocked(int locked) {
     if ((locked != 0) != g_pointerLocked) { static int n; if (n++ < 20) MSLogf(@"pointer %@", locked ? @"locked (gameplay)" : @"unlocked"); }
@@ -580,6 +626,7 @@ void MacShimSetPointerLocked(int locked) {
         for (id w in [(NSApplication *)NSApp windows]) {
             UIWindow *uw = [w valueForKey:@"uiWindow"]; [uw.rootViewController setNeedsUpdateOfPrefersPointerLocked];
         }
+        if (g_oPrefLocked) MSPointerLockAskAgain();
         [g_pointerIx invalidate];
     });
 }
@@ -621,14 +668,24 @@ static intptr_t MSExeSlide(void) {                 /* cached per game image (the
 /* Addresses inside one exact game program (they move with every game version). build.sh stores the original
  * executable's md5 in Info.plist (CyPortGameExe); an unknown game program gets 0 for each, and the code that needs one
  * stays off (logged) instead of writing into the wrong place. */
-typedef struct { const char *exeMD5, *name; uint64_t mouseGate, playerInputs, freeEntry, medOwns; } MSGameAddrs;
+typedef struct {
+    const char *exeMD5, *name;
+    uint64_t mouseGate, playerInputs, freeEntry, medOwns;
+    /* Per-version REDengine 4 read-only addresses for automatic Car / Weapon-in-hand HUD & Auto-ADS */
+    uint64_t gameEngine, playerSysCls, mountFacCls, transSysCls, weaponCls;
+    uint32_t frameworkOff, psMainOff, getItemInSlotVOff;
+    uint64_t mountArrAlloc;   /* allocator vtable an empty DynArray<MountingInfo> starts with (MountingFacility wrapper's local) */
+} MSGameAddrs;
 static const MSGameAddrs kMSGames[] = {
-    { "97345cfb45e7e5a03c5ca8d7adb1733f", "2.31a (GOG Mac)", 0x10853faf9, 0x10853fac0, 0x100012cac, 0x10000f434 },
+    { "97345cfb45e7e5a03c5ca8d7adb1733f", "2.31a (GOG Mac)", 0x10853faf9, 0x10853fac0, 0x100012cac, 0x10000f434,
+      0x1090f2f60, 0x10750dc40, 0x1088cf1f0, 0x108931bb8, 0x108a42418, 0x338, 0x604c0, 0x428, 0x107206548 },
     /* 2.5: the input state is a function-local static now (getter 0x10190339c, built on first use; gate getter
        0x101903ecc = ldrb [x0,#0x39] as before). Free hook not ported (Quarantine is an opt-in debug aid). */
-    { "02276ae5fd350073a0dd7babf0839145", "2.5 (GOG Mac)", 0x108601f91, 0x108601f58, 0, 0 },
+    { "02276ae5fd350073a0dd7babf0839145", "2.5 (GOG Mac)", 0x108601f91, 0x108601f58, 0, 0,
+      0x109a2a658, 0x1084be290, 0x1087a2080, 0x10880d218, 0x108926638, 0x378, 0x60580, 0x430, 0x107beb540 },
     /* 2.51: same input-state getter / gate accessor pair (0x103befa6c, 0x103bf059c - 0xb30 apart, as in 2.5) */
-    { "fa166be42ed493e6731425d91a975aa6", "2.51 (GOG Mac)", 0x109117cd1, 0x109117c98, 0, 0 },
+    { "fa166be42ed493e6731425d91a975aa6", "2.51 (GOG Mac)", 0x109117cd1, 0x109117c98, 0, 0,
+      0x109c4ec10, 0x109269980, 0x1093b99b0, 0x109425888, 0x10953df68, 0x378, 0x60580, 0x430, 0x107b94d88 },
 };
 static BOOL MSIsMultiGame(void) {                         /* Games/<version>/ in the bundle: the starter picks one */
     static int m = -1;
@@ -5074,12 +5131,643 @@ static void MSAnnounceEarlyPads(void) {
     }
 }
 typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool, MSCtlKeyboard, MSCtlOverlay /* "CET": opens CET's overlay */ } MSCtlKind;   /* Edit: ✎ opens the layout editor; Tool: − + ↺ ✓ in it */
+typedef enum { MSPadModeFoot = 0, MSPadModeGun = 1, MSPadModeCar = 2, MSPadModeCarCombat = 3 /* driver combat: weapon out behind the wheel */ } MSPadMode;
+static _Atomic int g_autoPadMode = MSPadModeFoot;
+static _Atomic int g_statePollBusy = 0;
+
+/* Read-only REDengine 4 player state query (runs on the game thread via MSGameAsync):
+   detects whether V is currently driving a vehicle (vehicleBaseObject) or holding a weapon (AttachmentSlots.WeaponRight). */
+typedef struct { void *instance; void *refCount; } MSRedHandle;
+static inline BOOL MSValidPtr(void *p) { return (uintptr_t)p > 0x100000000ULL && ((uintptr_t)p & 3) == 0; }
+static BOOL MSRedIsA(void *obj, void *wantClass) {
+    if (!MSValidPtr(obj) || !MSValidPtr(wantClass)) return NO;
+    void **vt = *(void ***)obj; if (!MSValidPtr(vt) || !MSValidPtr(vt[0])) return NO;
+    void *cls = ((void *(*)(void *))vt[0])(obj); /* ISerializable::GetNativeType (vtable slot 0) */
+    for (int depth = 0; MSValidPtr(cls) && depth < 20; depth++) {
+        if (cls == wantClass) return YES;
+        cls = *(void **)((uint8_t *)cls + 0x10); /* CClass::parent */
+    }
+    return NO;
+}
+static void MSPollPlayerState(void) {
+    const MSGameAddrs *g = MSGame();
+    if (!g || !g->gameEngine || g_frames < 120) { g_statePollBusy = 0; return; }
+    intptr_t slide = MSExeSlide();
+    void *engine = *(void *volatile *)(g->gameEngine + slide);
+    if (!MSValidPtr(engine)) { g_statePollBusy = 0; return; }
+    int32_t engineState = *(int32_t *)((uint8_t *)engine + 0x128); /* CBaseEngine::engineState (3 = Running) */
+    if (engineState != 3) { g_statePollBusy = 0; return; }
+    void *fw = *(void **)((uint8_t *)engine + g->frameworkOff);
+    if (!MSValidPtr(fw)) { g_statePollBusy = 0; return; }
+    void *gi = *(void **)((uint8_t *)fw + 0x10); /* CGameFramework::gameInstance */
+    if (!MSValidPtr(gi)) { g_statePollBusy = 0; return; }
+    void **giVt = *(void ***)gi;
+    if (!MSValidPtr(giVt) || !MSValidPtr(giVt[2])) { g_statePollBusy = 0; return; }
+    void *(*giGetSystem)(void *, void *) = (void *(*)(void *, void *))giVt[2]; /* GameInstance::GetSystem (+0x10) */
+
+    void *ps = giGetSystem(gi, (void *)(g->playerSysCls + slide));
+    if (!MSValidPtr(ps)) { g_statePollBusy = 0; return; }
+
+    MSRedHandle mainH = *(MSRedHandle *)((uint8_t *)ps + g->psMainOff);
+    void *mainPlayer = mainH.instance;
+
+    int mode = MSPadModeFoot;
+    if (MSValidPtr(mainPlayer)) {
+        /* 1. MountingFacility: is V on a vehicle seat? Same call the game's GetMountingInfoSingleWithObjects native
+           makes (wrapper read in all 3 versions): vtable +0x1c8 (this, &child, &parent, &slotName, &outInfos), out is a
+           DynArray<MountingInfo> {entries, u32 capacity, u32 size}; empty, its entries word holds its allocator, a
+           stateless object = a vtable pointer, also stored after the entries once grown; vtable +0x20 frees. */
+        BOOL inCar = NO;
+        void *mf = g->mountArrAlloc ? giGetSystem(gi, (void *)(g->mountFacCls + slide)) : NULL;
+        void **mfVt = MSValidPtr(mf) ? *(void ***)mf : NULL;
+        if (MSValidPtr(mfVt) && MSValidPtr(mfVt[0x1c8 / 8])) {
+            struct { void *entries; uint32_t capacity, size; } infos = { (void *)(g->mountArrAlloc + slide), 0, 0 };
+            MSRedHandle child = mainH, parent = { NULL, NULL }; uint64_t slotName = 0;   /* CName None: any slot */
+            ((void (*)(void *, MSRedHandle *, MSRedHandle *, uint64_t *, void *))mfVt[0x1c8 / 8])(mf, &child, &parent, &slotName, &infos);
+            if (infos.size && MSValidPtr(infos.entries)) {
+                uint64_t *info = infos.entries;                              /* childId, parentId, slotId.id (CName) */
+                static uint64_t passenger[3];
+                if (!passenger[0]) {                                         /* CName = FNV-1a 64 of the name */
+                    const char *names[3] = { "seat_front_right", "seat_back_left", "seat_back_right" };
+                    for (int i = 0; i < 3; i++) { uint64_t h = 0xcbf29ce484222325ULL; for (const char *c = names[i]; *c; c++) h = (h ^ (uint8_t)*c) * 0x100000001b3ULL; passenger[i] = h; }
+                }
+                BOOL passengerSeat = info[2] == passenger[0] || info[2] == passenger[1] || info[2] == passenger[2];
+                inCar = info[1] != 0 && !passengerSeat;                      /* a passenger can shoot: weapon check below */
+                static uint64_t saidSlot; if (info[1] && info[2] != saidSlot) { saidSlot = info[2]; MSLogf(@"touch controls: mounted, slot 0x%llx%@", (unsigned long long)info[2], passengerSeat ? @" (passenger)" : @""); }
+            }
+            if (infos.capacity && MSValidPtr(infos.entries)) {
+                void *alloc = *(void **)((uint8_t *)infos.entries + ((infos.capacity * 0x18 + 7) & ~7ULL));
+                if (MSValidPtr(alloc)) {
+                    struct { void *p; uint64_t n; } blk = { infos.entries, 0 };
+                    ((void (*)(void **, void *))(*(void ***)&alloc)[0x20 / 8])(&alloc, &blk);
+                }
+            }
+        }
+        if (inCar) mode = MSPadModeCar;
+        {   /* 2. Check TransactionSystem: does V have a weapon equipped in AttachmentSlots.WeaponRight? */
+            void *ts = giGetSystem(gi, (void *)(g->transSysCls + slide));
+            if (MSValidPtr(ts)) {
+                void **tsVt = *(void ***)ts;
+                if (MSValidPtr(tsVt)) {
+                    void (*getItem)(void *, void *, uint64_t, MSRedHandle *) =
+                        *(void (**)(void *, void *, uint64_t, MSRedHandle *))((uint8_t *)tsVt + g->getItemInSlotVOff);
+                    if (MSValidPtr((void *)getItem)) {
+                        MSRedHandle h = { NULL, NULL };
+                        /* TweakDBID("AttachmentSlots.WeaponRight") = crc32 | (27 << 32) */
+                        getItem(ts, mainPlayer, 0x0000001b7d8a3487ULL, &h);
+                        /* a gun, not fists / a blade / cyberware arms (also weapon objects in WeaponRight): only a ranged
+                           weapon has a current ranged attack (WeaponObject::GetCurrentRangedAttack = handle at +0x410 in
+                           2.31a, 2.5 and 2.51); LT is block with the others, so no Auto-ADS there */
+                        if (MSValidPtr(h.instance) && MSRedIsA(h.instance, (void *)(g->weaponCls + slide))) {
+                            BOOL ranged = MSValidPtr(*(void **)((uint8_t *)h.instance + 0x410));
+                            static int saidRanged = -1; if (saidRanged != ranged) { saidRanged = ranged; MSLogf(@"touch controls: weapon in hand, %@", ranged ? @"ranged" : @"melee / fists"); }
+                            if (inCar) mode = MSPadModeCarCombat;            /* driver combat (gun or blade): RB attacks */
+                            else if (ranged) mode = MSPadModeGun;
+                        }
+                        if (MSValidPtr(h.refCount)) __atomic_fetch_sub((uint32_t *)h.refCount, 1, __ATOMIC_ACQ_REL);
+                    }
+                }
+            }
+        }
+    }
+    int prev = atomic_exchange(&g_autoPadMode, mode);
+    if (prev != mode) MSLogf(@"touch controls: auto mode -> %@", mode == MSPadModeCarCombat ? @"CAR COMBAT" : mode == MSPadModeCar ? @"CAR" : mode == MSPadModeGun ? @"WEAPON" : @"ON-FOOT");
+    g_statePollBusy = 0;
+}
+
 @interface MSCtl : NSObject
 @property MSCtlKind kind; @property CGPoint center; @property CGFloat r; @property(copy) NSString *label;
-@property(weak) GCControllerButtonInput *button; @property int dpadX, dpadY; @property NSInteger key; @property(strong) CAShapeLayer *shape; @property(strong) CATextLayer *text;
+@property(weak) GCControllerButtonInput *button; @property int dpadX, dpadY; @property NSInteger key;
+@property(strong) CAShapeLayer *shape; @property(strong) CAShapeLayer *accent; @property(strong) CALayer *icon;
+@property CGFloat renderedR; @property int renderedState;
 @property(weak) UITouch *touch;
 @end
 @implementation MSCtl @end
+
+/* Cyberpunk 2077 HUD styling & bespoke vector icons for on-screen controls */
+static UIColor *MSCyberAccent(NSString *l, MSCtlKind kind, int mode) {
+    if (kind == MSCtlTool || kind == MSCtlToggle) return [UIColor colorWithRed:0.99 green:0.93 blue:0.04 alpha:1]; /* #FCEE0A */
+    if (mode == MSPadModeCarCombat) {
+        if ([l isEqual:@"RB"] || [l isEqual:@"LT"] || [l isEqual:@"A"] || [l isEqual:@"CET"]) return [UIColor colorWithRed:1.0 green:0.16 blue:0.29 alpha:1];
+        if ([l isEqual:@"RT"] || [l isEqual:@"LB"] || [l isEqual:@"X"] || [l isEqual:@"⧉"] || [l isEqual:@"≡"]) return [UIColor colorWithRed:0.99 green:0.93 blue:0.04 alpha:1];
+        return [UIColor colorWithRed:0.0 green:0.94 blue:1.0 alpha:1];
+    }
+    if (mode == MSPadModeCar) {
+        if ([l isEqual:@"RT"] || [l isEqual:@"▲"] || [l isEqual:@"L3"] || [l isEqual:@"B"] || [l isEqual:@"Y"] || [l isEqual:@"⧉"] || [l isEqual:@"≡"])
+            return [UIColor colorWithRed:0.99 green:0.93 blue:0.04 alpha:1];
+        if ([l isEqual:@"LT"] || [l isEqual:@"A"] || [l isEqual:@"RB"] || [l isEqual:@"CET"])
+            return [UIColor colorWithRed:1.0 green:0.16 blue:0.29 alpha:1];
+        return [UIColor colorWithRed:0.0 green:0.94 blue:1.0 alpha:1];
+    }
+    if ([l isEqual:@"RT"] || [l isEqual:@"RB"] || [l isEqual:@"B"] || [l isEqual:@"R3"] || [l isEqual:@"CET"])
+        return [UIColor colorWithRed:1.0 green:0.16 blue:0.29 alpha:1];                                            /* #FF2A4B */
+    if ([l isEqual:@"A"] || [l isEqual:@"Y"] || [l isEqual:@"⧉"] || [l isEqual:@"≡"])
+        return [UIColor colorWithRed:0.99 green:0.93 blue:0.04 alpha:1];                                          /* #FCEE0A */
+    return [UIColor colorWithRed:0.0 green:0.94 blue:1.0 alpha:1];                                                /* #00F0FF */
+}
+static UIColor *MSCyberSlashColor(UIColor *accent) {
+    CGFloat r = 0, g = 0, b = 0, a = 0; [accent getRed:&r green:&g blue:&b alpha:&a];
+    if (r > 0.8 && g > 0.8) return [UIColor colorWithRed:0.0 green:0.94 blue:1.0 alpha:0.95]; /* yellow btn -> cyan slash */
+    return [UIColor colorWithRed:0.99 green:0.93 blue:0.04 alpha:0.95];                       /* cyan/red btn -> yellow slash */
+}
+/* Asymmetric chamfered Cyberpunk HUD frame inscribed inside radius r */
+static UIBezierPath *MSCyberFramePath(CGPoint c, CGFloat r) {
+    CGFloat s = r * 0.94, big = s * 0.44, sm = s * 0.22;
+    UIBezierPath *p = [UIBezierPath bezierPath];
+    [p moveToPoint:CGPointMake(c.x - s + sm,  c.y - s)];
+    [p addLineToPoint:CGPointMake(c.x + s - big, c.y - s)];
+    [p addLineToPoint:CGPointMake(c.x + s,       c.y - s + big)];
+    [p addLineToPoint:CGPointMake(c.x + s,       c.y + s - sm)];
+    [p addLineToPoint:CGPointMake(c.x + s - sm,  c.y + s)];
+    [p addLineToPoint:CGPointMake(c.x - s + big, c.y + s)];
+    [p addLineToPoint:CGPointMake(c.x - s,       c.y + s - big)];
+    [p addLineToPoint:CGPointMake(c.x - s,       c.y - s + sm)];
+    [p closePath];
+    return p;
+}
+/* Inner neon corner ticks + chamfer highlight accent */
+static UIBezierPath *MSCyberAccentPath(CGPoint c, CGFloat r) {
+    CGFloat s = r * 0.78, tick = fmax(3.0, r * 0.22), big = s * 0.44;
+    UIBezierPath *p = [UIBezierPath bezierPath];
+    [p moveToPoint:CGPointMake(c.x - s, c.y - s + tick)];
+    [p addLineToPoint:CGPointMake(c.x - s, c.y - s)];
+    [p addLineToPoint:CGPointMake(c.x - s + tick, c.y - s)];
+    [p moveToPoint:CGPointMake(c.x + s - tick, c.y + s)];
+    [p addLineToPoint:CGPointMake(c.x + s, c.y + s)];
+    [p addLineToPoint:CGPointMake(c.x + s, c.y + s - tick)];
+    [p moveToPoint:CGPointMake(c.x + s - big, c.y - s)];
+    [p addLineToPoint:CGPointMake(c.x + s, c.y - s + big)];
+    return p;
+}
+/* Custom vector game-HUD glyphs (drawn in normalized [-1, 1] box around center pt with half-size s) */
+static BOOL MSCyberDrawCustomGlyph(CGContextRef cg, NSString *name, CGPoint pt, CGFloat s, UIColor *fg, UIColor *accent) {
+    if (![name hasPrefix:@"@"]) return NO;
+    CGFloat (^X)(CGFloat) = ^CGFloat(CGFloat v) { return pt.x + v * s; };
+    CGFloat (^Y)(CGFloat) = ^CGFloat(CGFloat v) { return pt.y + v * s; };
+    CGFloat lw = fmax(1.2, s * 0.16);
+    CGContextSaveGState(cg);
+    CGContextSetFillColorWithColor(cg, fg.CGColor);
+    CGContextSetStrokeColorWithColor(cg, fg.CGColor);
+    CGContextSetLineWidth(cg, lw);
+    CGContextSetLineCap(cg, kCGLineCapRound);
+    CGContextSetLineJoin(cg, kCGLineJoinRound);
+
+    if ([name isEqual:@"@shoot"]) {
+        /* Pistol silhouette + 3 muzzle flash rays */
+        UIBezierPath *p = [UIBezierPath bezierPath];
+        [p moveToPoint:CGPointMake(X(-0.90), Y(-0.34))];
+        [p addLineToPoint:CGPointMake(X(0.42), Y(-0.34))];
+        [p addLineToPoint:CGPointMake(X(0.42), Y(-0.02))];
+        [p addLineToPoint:CGPointMake(X(-0.22), Y(-0.02))];
+        [p addLineToPoint:CGPointMake(X(-0.36), Y(0.68))];
+        [p addLineToPoint:CGPointMake(X(-0.76), Y(0.68))];
+        [p addLineToPoint:CGPointMake(X(-0.62), Y(0.02))];
+        [p addLineToPoint:CGPointMake(X(-0.90), Y(0.02))];
+        [p closePath];
+        [p fill];
+        /* trigger guard */
+        UIBezierPath *tg = [UIBezierPath bezierPath];
+        [tg moveToPoint:CGPointMake(X(-0.28), Y(0.00))];
+        [tg addLineToPoint:CGPointMake(X(-0.06), Y(0.00))];
+        [tg addLineToPoint:CGPointMake(X(-0.10), Y(0.26))];
+        [tg addLineToPoint:CGPointMake(X(-0.32), Y(0.26))];
+        tg.lineWidth = fmax(1.0, s * 0.11); [tg stroke];
+        /* bright muzzle flash rays */
+        CGContextSetStrokeColorWithColor(cg, accent.CGColor);
+        CGContextSetLineWidth(cg, fmax(1.2, s * 0.14));
+        CGContextMoveToPoint(cg, X(0.56), Y(-0.18)); CGContextAddLineToPoint(cg, X(0.96), Y(-0.18));
+        CGContextMoveToPoint(cg, X(0.54), Y(-0.36)); CGContextAddLineToPoint(cg, X(0.86), Y(-0.62));
+        CGContextMoveToPoint(cg, X(0.54), Y(0.00));  CGContextAddLineToPoint(cg, X(0.86), Y(0.26));
+        CGContextStrokePath(cg);
+    } else if ([name isEqual:@"@aim"]) {
+        /* Sniper / optic scope reticle */
+        CGFloat rr = s * 0.68;
+        CGContextStrokeEllipseInRect(cg, CGRectMake(pt.x - rr, pt.y - rr, 2 * rr, 2 * rr));
+        CGContextMoveToPoint(cg, X(0), Y(-0.96)); CGContextAddLineToPoint(cg, X(0), Y(-0.36));
+        CGContextMoveToPoint(cg, X(0), Y(0.36));  CGContextAddLineToPoint(cg, X(0), Y(0.96));
+        CGContextMoveToPoint(cg, X(-0.96), Y(0)); CGContextAddLineToPoint(cg, X(-0.36), Y(0));
+        CGContextMoveToPoint(cg, X(0.36), Y(0));  CGContextAddLineToPoint(cg, X(0.96), Y(0));
+        CGContextStrokePath(cg);
+        CGContextSetFillColorWithColor(cg, accent.CGColor);
+        CGFloat dr = fmax(1.6, s * 0.16);
+        CGContextFillEllipseInRect(cg, CGRectMake(pt.x - dr, pt.y - dr, 2 * dr, 2 * dr));
+    } else if ([name isEqual:@"@grenade"]) {
+        /* Fragmentation grenade body + neck + lever + pull-ring */
+        UIBezierPath *body = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(X(-0.46), Y(-0.32), s * 0.92, s * 1.18) cornerRadius:s * 0.38];
+        [body fill];
+        /* neck & fuse */
+        CGContextFillRect(cg, CGRectMake(X(-0.20), Y(-0.66), s * 0.40, s * 0.36));
+        CGContextFillRect(cg, CGRectMake(X(-0.30), Y(-0.78), s * 0.60, s * 0.16));
+        /* lever on right */
+        UIBezierPath *lev = [UIBezierPath bezierPath];
+        [lev moveToPoint:CGPointMake(X(0.28), Y(-0.72))];
+        [lev addLineToPoint:CGPointMake(X(0.62), Y(-0.56))];
+        [lev addLineToPoint:CGPointMake(X(0.70), Y(0.26))];
+        lev.lineWidth = fmax(1.2, s * 0.15); [lev stroke];
+        /* pull-ring on left */
+        CGFloat pr = s * 0.22;
+        CGContextSetStrokeColorWithColor(cg, accent.CGColor);
+        CGContextStrokeEllipseInRect(cg, CGRectMake(X(-0.66) - pr, Y(-0.64) - pr, 2 * pr, 2 * pr));
+        /* horizontal segment cuts */
+        CGContextSetStrokeColorWithColor(cg, [UIColor colorWithWhite:0 alpha:0.65].CGColor);
+        CGContextSetLineWidth(cg, fmax(0.9, s * 0.09));
+        CGContextMoveToPoint(cg, X(-0.44), Y(0.08)); CGContextAddLineToPoint(cg, X(0.44), Y(0.08));
+        CGContextMoveToPoint(cg, X(-0.42), Y(0.42)); CGContextAddLineToPoint(cg, X(0.42), Y(0.42));
+        CGContextStrokePath(cg);
+    } else if ([name isEqual:@"@scan"]) {
+        /* Kiroshi cybernetic eye inside corner brackets */
+        CGFloat br = 0.88, tk = 0.42;
+        CGContextSetStrokeColorWithColor(cg, accent.CGColor);
+        CGContextSetLineWidth(cg, fmax(1.1, s * 0.13));
+        CGContextMoveToPoint(cg, X(-br), Y(-br + tk)); CGContextAddLineToPoint(cg, X(-br), Y(-br)); CGContextAddLineToPoint(cg, X(-br + tk), Y(-br));
+        CGContextMoveToPoint(cg, X(br - tk), Y(-br));  CGContextAddLineToPoint(cg, X(br), Y(-br));  CGContextAddLineToPoint(cg, X(br), Y(-br + tk));
+        CGContextMoveToPoint(cg, X(-br), Y(br - tk));  CGContextAddLineToPoint(cg, X(-br), Y(br));  CGContextAddLineToPoint(cg, X(-br + tk), Y(br));
+        CGContextMoveToPoint(cg, X(br - tk), Y(br));   CGContextAddLineToPoint(cg, X(br), Y(br));   CGContextAddLineToPoint(cg, X(br), Y(br - tk));
+        CGContextStrokePath(cg);
+        /* eye contour */
+        CGContextSetStrokeColorWithColor(cg, fg.CGColor);
+        CGContextSetLineWidth(cg, fmax(1.2, s * 0.14));
+        UIBezierPath *eye = [UIBezierPath bezierPath];
+        [eye moveToPoint:CGPointMake(X(-0.66), Y(0))];
+        [eye addQuadCurveToPoint:CGPointMake(X(0.66), Y(0)) controlPoint:CGPointMake(X(0), Y(-0.62))];
+        [eye addQuadCurveToPoint:CGPointMake(X(-0.66), Y(0)) controlPoint:CGPointMake(X(0), Y(0.62))];
+        [eye stroke];
+        CGFloat ir = s * 0.24;
+        CGContextFillEllipseInRect(cg, CGRectMake(pt.x - ir, pt.y - ir, 2 * ir, 2 * ir));
+    } else if ([name isEqual:@"@jump"]) {
+        /* Dynamic jumping figure over ground line */
+        CGFloat hr = s * 0.21;
+        CGContextFillEllipseInRect(cg, CGRectMake(X(0.06) - hr, Y(-0.72) - hr, 2 * hr, 2 * hr));
+        CGContextSetLineWidth(cg, fmax(1.6, s * 0.20));
+        /* torso + raised arms */
+        CGContextMoveToPoint(cg, X(0.04), Y(-0.42)); CGContextAddLineToPoint(cg, X(-0.08), Y(0.12));
+        CGContextMoveToPoint(cg, X(-0.46), Y(-0.52)); CGContextAddLineToPoint(cg, X(0.00), Y(-0.28)); CGContextAddLineToPoint(cg, X(0.50), Y(-0.66));
+        /* bent leaping legs */
+        CGContextMoveToPoint(cg, X(-0.08), Y(0.12)); CGContextAddLineToPoint(cg, X(-0.48), Y(0.30)); CGContextAddLineToPoint(cg, X(-0.26), Y(0.62));
+        CGContextMoveToPoint(cg, X(-0.08), Y(0.12)); CGContextAddLineToPoint(cg, X(0.32), Y(0.24));  CGContextAddLineToPoint(cg, X(0.18), Y(0.56));
+        CGContextStrokePath(cg);
+        /* ground line */
+        CGContextSetStrokeColorWithColor(cg, accent.CGColor);
+        CGContextSetLineWidth(cg, fmax(1.1, s * 0.13));
+        CGContextMoveToPoint(cg, X(-0.74), Y(0.84)); CGContextAddLineToPoint(cg, X(0.74), Y(0.84));
+        CGContextStrokePath(cg);
+    } else if ([name isEqual:@"@crouch"]) {
+        /* Low crouching / kneeling figure */
+        CGFloat hr = s * 0.22;
+        CGContextFillEllipseInRect(cg, CGRectMake(X(0.16) - hr, Y(-0.36) - hr, 2 * hr, 2 * hr));
+        CGContextSetLineWidth(cg, fmax(1.6, s * 0.20));
+        /* hunched torso */
+        CGContextMoveToPoint(cg, X(0.08), Y(-0.06)); CGContextAddLineToPoint(cg, X(-0.26), Y(0.28));
+        /* forward arm */
+        CGContextMoveToPoint(cg, X(0.04), Y(-0.02)); CGContextAddLineToPoint(cg, X(0.46), Y(0.16));
+        /* crouched legs */
+        CGContextMoveToPoint(cg, X(-0.26), Y(0.28)); CGContextAddLineToPoint(cg, X(0.22), Y(0.38)); CGContextAddLineToPoint(cg, X(0.18), Y(0.74));
+        CGContextMoveToPoint(cg, X(-0.26), Y(0.28)); CGContextAddLineToPoint(cg, X(-0.48), Y(0.72));
+        CGContextStrokePath(cg);
+        CGContextSetStrokeColorWithColor(cg, accent.CGColor);
+        CGContextSetLineWidth(cg, fmax(1.1, s * 0.13));
+        CGContextMoveToPoint(cg, X(-0.74), Y(0.84)); CGContextAddLineToPoint(cg, X(0.74), Y(0.84));
+        CGContextStrokePath(cg);
+    } else if ([name isEqual:@"@dash"]) {
+        /* Double speed chevron >> with motion lines */
+        CGContextSetLineWidth(cg, fmax(1.6, s * 0.20));
+        CGContextMoveToPoint(cg, X(-0.10), Y(-0.56)); CGContextAddLineToPoint(cg, X(0.38), Y(0)); CGContextAddLineToPoint(cg, X(-0.10), Y(0.56));
+        CGContextMoveToPoint(cg, X(0.34), Y(-0.56));  CGContextAddLineToPoint(cg, X(0.82), Y(0)); CGContextAddLineToPoint(cg, X(0.34), Y(0.56));
+        CGContextStrokePath(cg);
+        CGContextSetStrokeColorWithColor(cg, accent.CGColor);
+        CGContextSetLineWidth(cg, fmax(1.1, s * 0.14));
+        CGContextMoveToPoint(cg, X(-0.84), Y(-0.34)); CGContextAddLineToPoint(cg, X(-0.28), Y(-0.34));
+        CGContextMoveToPoint(cg, X(-0.92), Y(0.00));  CGContextAddLineToPoint(cg, X(-0.16), Y(0.00));
+        CGContextMoveToPoint(cg, X(-0.84), Y(0.34));  CGContextAddLineToPoint(cg, X(-0.28), Y(0.34));
+        CGContextStrokePath(cg);
+    } else if ([name isEqual:@"@reload"]) {
+        /* Bullet inside circular reload arrow */
+        CGFloat rr = s * 0.72;
+        CGContextAddArc(cg, pt.x, pt.y, rr, -M_PI * 0.85, M_PI * 0.65, 0);
+        CGContextStrokePath(cg);
+        /* arrowhead at top-right */
+        CGContextMoveToPoint(cg, X(0.28), Y(-0.84)); CGContextAddLineToPoint(cg, X(0.68), Y(-0.46)); CGContextAddLineToPoint(cg, X(0.20), Y(-0.44));
+        CGContextStrokePath(cg);
+        /* bullet in center */
+        CGContextSetFillColorWithColor(cg, accent.CGColor);
+        UIBezierPath *b = [UIBezierPath bezierPath];
+        [b moveToPoint:CGPointMake(X(0), Y(-0.42))];
+        [b addLineToPoint:CGPointMake(X(0.18), Y(-0.12))];
+        [b addLineToPoint:CGPointMake(X(0.18), Y(0.38))];
+        [b addLineToPoint:CGPointMake(X(-0.18), Y(0.38))];
+        [b addLineToPoint:CGPointMake(X(-0.18), Y(-0.12))];
+        [b closePath]; [b fill];
+    } else if ([name isEqual:@"@interact"]) {
+        /* Grabbing / interact hand + glowing target ring */
+        CGContextSetStrokeColorWithColor(cg, accent.CGColor);
+        CGFloat tr = s * 0.30;
+        CGContextStrokeEllipseInRect(cg, CGRectMake(X(-0.12) - tr, Y(-0.56) - tr, 2 * tr, 2 * tr));
+        CGContextSetFillColorWithColor(cg, fg.CGColor);
+        /* index finger pointing up + palm */
+        UIBezierPath *h = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(X(-0.24), Y(-0.56), s * 0.24, s * 0.72) cornerRadius:s * 0.12];
+        [h fill];
+        UIBezierPath *palm = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(X(-0.42), Y(-0.02), s * 0.84, s * 0.76) cornerRadius:s * 0.24];
+        [palm fill];
+    } else if ([name isEqual:@"@swapgun"]) {
+        /* Compact pistol + opposing swap arrows */
+        UIBezierPath *p = [UIBezierPath bezierPath];
+        [p moveToPoint:CGPointMake(X(-0.62), Y(-0.14))];
+        [p addLineToPoint:CGPointMake(X(0.56), Y(-0.14))];
+        [p addLineToPoint:CGPointMake(X(0.56), Y(0.12))];
+        [p addLineToPoint:CGPointMake(X(-0.08), Y(0.12))];
+        [p addLineToPoint:CGPointMake(X(-0.20), Y(0.56))];
+        [p addLineToPoint:CGPointMake(X(-0.52), Y(0.56))];
+        [p addLineToPoint:CGPointMake(X(-0.40), Y(0.12))];
+        [p addLineToPoint:CGPointMake(X(-0.62), Y(0.12))];
+        [p closePath]; [p fill];
+        CGContextSetStrokeColorWithColor(cg, accent.CGColor);
+        CGContextSetLineWidth(cg, fmax(1.2, s * 0.14));
+        /* top arrow right */
+        CGContextMoveToPoint(cg, X(-0.56), Y(-0.56)); CGContextAddLineToPoint(cg, X(0.56), Y(-0.56));
+        CGContextMoveToPoint(cg, X(0.32), Y(-0.78));  CGContextAddLineToPoint(cg, X(0.58), Y(-0.56)); CGContextAddLineToPoint(cg, X(0.32), Y(-0.34));
+        /* bottom arrow left */
+        CGContextMoveToPoint(cg, X(0.56), Y(0.76));  CGContextAddLineToPoint(cg, X(-0.26), Y(0.76));
+        CGContextMoveToPoint(cg, X(-0.04), Y(0.56)); CGContextAddLineToPoint(cg, X(-0.28), Y(0.76)); CGContextAddLineToPoint(cg, X(-0.04), Y(0.94));
+        CGContextStrokePath(cg);
+    } else if ([name isEqual:@"@melee"]) {
+        /* Diagonal cyber-katana / combat blade */
+        UIBezierPath *blade = [UIBezierPath bezierPath];
+        [blade moveToPoint:CGPointMake(X(0.84), Y(-0.84))];
+        [blade addLineToPoint:CGPointMake(X(0.52), Y(-0.76))];
+        [blade addLineToPoint:CGPointMake(X(-0.36), Y(0.12))];
+        [blade addLineToPoint:CGPointMake(X(-0.12), Y(0.36))];
+        [blade addLineToPoint:CGPointMake(X(0.76), Y(-0.52))];
+        [blade closePath]; [blade fill];
+        /* crossguard + hilt */
+        CGContextSetStrokeColorWithColor(cg, accent.CGColor);
+        CGContextSetLineWidth(cg, fmax(1.6, s * 0.20));
+        CGContextMoveToPoint(cg, X(-0.52), Y(-0.04)); CGContextAddLineToPoint(cg, X(0.04), Y(0.52));
+        CGContextStrokePath(cg);
+        CGContextSetStrokeColorWithColor(cg, fg.CGColor);
+        CGContextSetLineWidth(cg, fmax(1.8, s * 0.24));
+        CGContextMoveToPoint(cg, X(-0.28), Y(0.28)); CGContextAddLineToPoint(cg, X(-0.76), Y(0.76));
+        CGContextStrokePath(cg);
+    } else if ([name isEqual:@"@tag"]) {
+        /* Cyberpunk enemy tag chevron V + center dot */
+        UIBezierPath *tri = [UIBezierPath bezierPath];
+        [tri moveToPoint:CGPointMake(X(-0.68), Y(-0.48))];
+        [tri addLineToPoint:CGPointMake(X(0.68), Y(-0.48))];
+        [tri addLineToPoint:CGPointMake(X(0), Y(0.74))];
+        [tri closePath];
+        tri.lineWidth = lw; [tri stroke];
+        CGContextSetFillColorWithColor(cg, accent.CGColor);
+        CGFloat dr = fmax(1.6, s * 0.20);
+        CGContextFillEllipseInRect(cg, CGRectMake(X(0) - dr, Y(-0.08) - dr, 2 * dr, 2 * dr));
+    } else if ([name isEqual:@"@heal"]) {
+        /* Medical cross inside inhaler/capsule outline */
+        UIBezierPath *box = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(X(-0.74), Y(-0.74), s * 1.48, s * 1.48) cornerRadius:s * 0.28];
+        box.lineWidth = fmax(1.2, s * 0.14); [box stroke];
+        CGContextSetFillColorWithColor(cg, accent.CGColor);
+        CGContextFillRect(cg, CGRectMake(X(-0.18), Y(-0.50), s * 0.36, s * 1.00));
+        CGContextFillRect(cg, CGRectMake(X(-0.50), Y(-0.18), s * 1.00, s * 0.36));
+    } else if ([name isEqual:@"@gas"]) {
+        /* Car accelerator pedal + upward arrow */
+        UIBezierPath *ped = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(X(-0.34), Y(-0.14), s * 0.68, s * 0.96) cornerRadius:s * 0.14];
+        [ped fill];
+        /* grip grooves */
+        CGContextSetStrokeColorWithColor(cg, [UIColor colorWithWhite:0 alpha:0.65].CGColor);
+        CGContextSetLineWidth(cg, fmax(1.0, s * 0.10));
+        CGContextMoveToPoint(cg, X(-0.20), Y(0.14)); CGContextAddLineToPoint(cg, X(0.20), Y(0.14));
+        CGContextMoveToPoint(cg, X(-0.20), Y(0.38)); CGContextAddLineToPoint(cg, X(0.20), Y(0.38));
+        CGContextMoveToPoint(cg, X(-0.20), Y(0.62)); CGContextAddLineToPoint(cg, X(0.20), Y(0.62));
+        CGContextStrokePath(cg);
+        /* bold accelerate arrow above */
+        CGContextSetStrokeColorWithColor(cg, accent.CGColor);
+        CGContextSetLineWidth(cg, fmax(1.6, s * 0.19));
+        CGContextMoveToPoint(cg, X(-0.42), Y(-0.44)); CGContextAddLineToPoint(cg, X(0), Y(-0.86)); CGContextAddLineToPoint(cg, X(0.42), Y(-0.44));
+        CGContextStrokePath(cg);
+    } else if ([name isEqual:@"@brake"]) {
+        /* Wide car brake pedal + downward reverse chevron */
+        UIBezierPath *ped = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(X(-0.62), Y(-0.66), s * 1.24, s * 0.78) cornerRadius:s * 0.16];
+        [ped fill];
+        CGContextSetStrokeColorWithColor(cg, [UIColor colorWithWhite:0 alpha:0.65].CGColor);
+        CGContextSetLineWidth(cg, fmax(1.0, s * 0.10));
+        CGContextMoveToPoint(cg, X(-0.36), Y(-0.42)); CGContextAddLineToPoint(cg, X(0.36), Y(-0.42));
+        CGContextMoveToPoint(cg, X(-0.36), Y(-0.14)); CGContextAddLineToPoint(cg, X(0.36), Y(-0.14));
+        CGContextStrokePath(cg);
+        CGContextSetStrokeColorWithColor(cg, accent.CGColor);
+        CGContextSetLineWidth(cg, fmax(1.6, s * 0.19));
+        CGContextMoveToPoint(cg, X(-0.42), Y(0.42)); CGContextAddLineToPoint(cg, X(0), Y(0.84)); CGContextAddLineToPoint(cg, X(0.42), Y(0.42));
+        CGContextStrokePath(cg);
+    } else if ([name isEqual:@"@handbrake"]) {
+        /* Classic automotive (P) handbrake icon */
+        CGFloat r1 = s * 0.54, r2 = s * 0.84;
+        CGContextStrokeEllipseInRect(cg, CGRectMake(pt.x - r1, pt.y - r1, 2 * r1, 2 * r1));
+        CGContextSetStrokeColorWithColor(cg, accent.CGColor);
+        CGContextAddArc(cg, pt.x, pt.y, r2, -M_PI * 0.30, M_PI * 0.30, 0);
+        CGContextStrokePath(cg);
+        CGContextAddArc(cg, pt.x, pt.y, r2, M_PI * 0.70, M_PI * 1.30, 0);
+        CGContextStrokePath(cg);
+        UIFont *pf = [UIFont monospacedSystemFontOfSize:fmax(7.5, s * 0.92) weight:UIFontWeightHeavy];
+        NSDictionary *at = @{ NSFontAttributeName: pf, NSForegroundColorAttributeName: fg };
+        CGSize psz = [@"P" sizeWithAttributes:at];
+        [@"P" drawAtPoint:CGPointMake(pt.x - psz.width * 0.5, pt.y - psz.height * 0.5) withAttributes:at];
+    } else if ([name isEqual:@"@headlights"]) {
+        /* Automotive headlight dome + 4 beam rays */
+        UIBezierPath *lamp = [UIBezierPath bezierPath];
+        [lamp moveToPoint:CGPointMake(X(-0.08), Y(-0.56))];
+        [lamp addQuadCurveToPoint:CGPointMake(X(-0.08), Y(0.56)) controlPoint:CGPointMake(X(-0.92), Y(0))];
+        [lamp closePath]; [lamp fill];
+        CGContextSetStrokeColorWithColor(cg, accent.CGColor);
+        CGContextSetLineWidth(cg, fmax(1.2, s * 0.15));
+        for (int i = 0; i < 4; i++) {
+            CGFloat yy = -0.45 + i * 0.30;
+            CGContextMoveToPoint(cg, X(0.14), Y(yy));
+            CGContextAddLineToPoint(cg, X(0.86), Y(yy + 0.16));
+        }
+        CGContextStrokePath(cg);
+    } else if ([name isEqual:@"@horn"]) {
+        /* Car horn trumpet + sound waves */
+        UIBezierPath *h = [UIBezierPath bezierPath];
+        [h moveToPoint:CGPointMake(X(-0.78), Y(-0.14))];
+        [h addLineToPoint:CGPointMake(X(-0.22), Y(-0.14))];
+        [h addLineToPoint:CGPointMake(X(0.32), Y(-0.58))];
+        [h addLineToPoint:CGPointMake(X(0.32), Y(0.58))];
+        [h addLineToPoint:CGPointMake(X(-0.22), Y(0.14))];
+        [h addLineToPoint:CGPointMake(X(-0.78), Y(0.14))];
+        [h closePath]; [h fill];
+        CGContextSetStrokeColorWithColor(cg, accent.CGColor);
+        CGContextAddArc(cg, X(0.32), Y(0), s * 0.32, -M_PI * 0.32, M_PI * 0.32, 0);
+        CGContextStrokePath(cg);
+        CGContextAddArc(cg, X(0.32), Y(0), s * 0.56, -M_PI * 0.35, M_PI * 0.35, 0);
+        CGContextStrokePath(cg);
+    } else if ([name isEqual:@"@lookback"]) {
+        /* Rearview U-turn arrow */
+        CGContextSetLineWidth(cg, fmax(1.5, s * 0.18));
+        CGContextMoveToPoint(cg, X(-0.46), Y(0.72));
+        CGContextAddLineToPoint(cg, X(-0.46), Y(-0.22));
+        CGContextAddArc(cg, X(0.02), Y(-0.22), s * 0.48, M_PI, 0, 0);
+        CGContextAddLineToPoint(cg, X(0.50), Y(0.54));
+        CGContextStrokePath(cg);
+        CGContextSetStrokeColorWithColor(cg, accent.CGColor);
+        CGContextMoveToPoint(cg, X(0.16), Y(0.24)); CGContextAddLineToPoint(cg, X(0.50), Y(0.62)); CGContextAddLineToPoint(cg, X(0.84), Y(0.24));
+        CGContextStrokePath(cg);
+    } else if ([name isEqual:@"@exitcar"]) {
+        /* Open door frame + outward arrow */
+        CGContextMoveToPoint(cg, X(0.08), Y(-0.72)); CGContextAddLineToPoint(cg, X(-0.68), Y(-0.72));
+        CGContextAddLineToPoint(cg, X(-0.68), Y(0.72)); CGContextAddLineToPoint(cg, X(0.08), Y(0.72));
+        CGContextStrokePath(cg);
+        CGContextSetStrokeColorWithColor(cg, accent.CGColor);
+        CGContextSetLineWidth(cg, fmax(1.5, s * 0.18));
+        CGContextMoveToPoint(cg, X(-0.22), Y(0)); CGContextAddLineToPoint(cg, X(0.78), Y(0));
+        CGContextMoveToPoint(cg, X(0.44), Y(-0.36)); CGContextAddLineToPoint(cg, X(0.82), Y(0)); CGContextAddLineToPoint(cg, X(0.44), Y(0.36));
+        CGContextStrokePath(cg);
+    } else if ([name isEqual:@"@punch"]) {
+        /* Impact burst / fist strike */
+        UIBezierPath *f = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(X(-0.48), Y(-0.44), s * 0.96, s * 0.88) cornerRadius:s * 0.24];
+        [f fill];
+        CGContextSetStrokeColorWithColor(cg, accent.CGColor);
+        CGContextMoveToPoint(cg, X(-0.84), Y(-0.64)); CGContextAddLineToPoint(cg, X(-0.56), Y(-0.40));
+        CGContextMoveToPoint(cg, X(0.84), Y(-0.64));  CGContextAddLineToPoint(cg, X(0.56), Y(-0.40));
+        CGContextMoveToPoint(cg, X(0), Y(-0.90));     CGContextAddLineToPoint(cg, X(0), Y(-0.56));
+        CGContextStrokePath(cg);
+    } else {
+        CGContextRestoreGState(cg);
+        return NO;
+    }
+    CGContextRestoreGState(cg);
+    return YES;
+}
+/* Map each CyPort control to its icon(s) for the current mode, from the game's own gamepad bindings
+   (r6/config/inputContexts.xml + inputUserMappings.xml: VehicleDriveBase, Locomotion, Combat, Items, Abilities ...) */
+static void MSCyberIconsForLabel(NSString *l, int mode, NSString **sym1, NSString **sym2, NSString **badge) {
+    *sym1 = nil; *sym2 = nil; *badge = nil;
+    if (mode == MSPadModeCarCombat) {                                 /* BaseVehicleDriverCombat + VehicleDriverCombat */
+        if ([l isEqual:@"RT"])          { *sym1 = @"@gas";          *badge = @"GAS"; }      /* Accelerate */
+        else if ([l isEqual:@"LT"])     { *sym1 = @"@brake";        *badge = @"BRAKE"; }    /* Decelerate */
+        else if ([l isEqual:@"RB"])     { *sym1 = @"@shoot";        *badge = @"FIRE"; }     /* RangedAttack / MeleeAttack */
+        else if ([l isEqual:@"LB"])     { *sym1 = @"@aim";          *badge = @"AIM"; }      /* CameraAim / MeleeBlock */
+        else if ([l isEqual:@"X"])      { *sym1 = @"@reload";       *badge = @"RELOAD"; }   /* Reload */
+        else if ([l isEqual:@"A"])      { *sym1 = @"@handbrake";    *badge = @"HBRK"; }     /* Handbrake */
+        else if ([l isEqual:@"B"])      { *sym1 = @"hand.raised.fill"; *badge = @"STOW"; }  /* ExitCombatMode (hold: exit car) */
+        else if ([l isEqual:@"Y"])      { *sym1 = @"@swapgun";      *badge = @"SWAP"; }     /* SwitchItem */
+        else if ([l isEqual:@"L3"])     { *sym1 = @"arrow.counterclockwise"; *badge = @"CAM"; }   /* VehicleCameraReset */
+        else if ([l isEqual:@"R3"])     { *sym1 = @"@lookback";     *badge = @"BACK"; }     /* VehicleInverseCameraToggle */
+        else if ([l isEqual:@"▲"])      { *sym1 = @"@heal";         *badge = @"HEAL"; }     /* UseConsumable */
+        else if ([l isEqual:@"◀"])      { *sym1 = @"@headlights";   *badge = @"LIGHT"; }    /* CycleLights */
+        else if ([l isEqual:@"▶"])      { *sym1 = @"camera.fill";   *badge = @"CAM"; }      /* ToggleVehCamera */
+    } else if (mode == MSPadModeCar) {                                /* VehicleDriveBase + VehicleAuxillary + Items */
+        if ([l isEqual:@"RT"])          { *sym1 = @"@gas";          *badge = @"GAS"; }      /* Accelerate */
+        else if ([l isEqual:@"LT"])     { *sym1 = @"@brake";        *badge = @"BRAKE"; }    /* Decelerate / reverse */
+        else if ([l isEqual:@"A"])      { *sym1 = @"@handbrake";    *badge = @"HBRK"; }     /* Handbrake */
+        else if ([l isEqual:@"B"])      { *sym1 = @"@exitcar";      *badge = @"EXIT"; }     /* Exit */
+        else if ([l isEqual:@"X"])      { *sym1 = @"@horn";         *badge = @"HORN"; }     /* VehicleHorn */
+        else if ([l isEqual:@"Y"])      { *sym1 = @"@shoot";        *badge = @"COMBAT"; }   /* EnterCombatMode */
+        else if ([l isEqual:@"LB"])     { *sym1 = @"@scan";         *badge = @"SCAN"; }     /* VisionHold */
+        else if ([l isEqual:@"RB"])     { *sym1 = @"circle.grid.cross.fill"; *badge = @"WHEEL"; }   /* VehicleInsideWheel (hold) */
+        else if ([l isEqual:@"L3"])     { *sym1 = @"steeringwheel"; *badge = @"AUTO"; }     /* camera reset / hold autodrive */
+        else if ([l isEqual:@"R3"])     { *sym1 = @"@lookback";     *badge = @"BACK"; }     /* VehicleInverseCameraToggle */
+        else if ([l isEqual:@"▲"])      { *sym1 = @"@heal";         *badge = @"HEAL"; }     /* UseConsumable */
+        else if ([l isEqual:@"▼"])      { *sym1 = @"minus.magnifyingglass"; *badge = @"ZOOM"; }   /* ZoomOut */
+        else if ([l isEqual:@"◀"])      { *sym1 = @"@headlights";   *badge = @"LIGHT"; }    /* CycleLights / siren */
+        else if ([l isEqual:@"▶"])      { *sym1 = @"camera.fill";   *badge = @"CAM"; }      /* ToggleVehCamera */
+    } else {                                                          /* Locomotion, Combat, Items, Abilities, VisionActions */
+        BOOL gun = mode == MSPadModeGun;
+        if ([l isEqual:@"RT"])          { *sym1 = gun ? @"@shoot" : @"@punch"; *badge = gun ? @"FIRE" : @"ATK"; }   /* RangedAttack / MeleeAttack */
+        else if ([l isEqual:@"LT"])     { *sym1 = gun ? @"@aim" : @"shield.fill"; *badge = gun ? @"ADS" : @"BLOCK"; } /* RangedADS / MeleeBlock */
+        else if ([l isEqual:@"RB"])     { *sym1 = @"@grenade";      *badge = @"GADGET"; }   /* UseCombatGadget */
+        else if ([l isEqual:@"LB"])     { *sym1 = @"@scan";         *badge = @"SCAN"; }     /* VisionHold / Ping */
+        else if ([l isEqual:@"A"])      { *sym1 = @"@jump";         *badge = @"JUMP"; }     /* Jump */
+        else if ([l isEqual:@"B"])      { *sym1 = @"@crouch"; *sym2 = @"@dash"; *badge = @"B"; }   /* ToggleCrouch / Dodge */
+        else if ([l isEqual:@"X"])      { if (gun) { *sym1 = @"@reload"; *sym2 = @"@interact"; *badge = @"X"; } else { *sym1 = @"@interact"; *badge = @"USE"; } }   /* Reload / interact */
+        else if ([l isEqual:@"Y"])      { *sym1 = @"@swapgun";      *badge = @"SWAP"; }     /* SwitchItem / WeaponWheel (hold) */
+        else if ([l isEqual:@"L3"])     { *sym1 = @"figure.run";    *badge = @"RUN"; }      /* ToggleSprint */
+        else if ([l isEqual:@"R3"])     { *sym1 = @"@melee"; *sym2 = @"@tag"; *badge = @"R3"; }   /* QuickMelee / TagButton */
+        else if ([l isEqual:@"▲"])      { *sym1 = @"@heal";         *badge = @"HEAL"; }     /* UseConsumable */
+        else if ([l isEqual:@"▼"])      { *sym1 = @"list.bullet";   *badge = @"QUEST"; }    /* CycleTrackedQuestEntry / notifications */
+        else if ([l isEqual:@"◀"])      { *sym1 = @"radio.fill";    *badge = @"RADIO"; }    /* PocketRadio */
+        else if ([l isEqual:@"▶"])      { *sym1 = @"car.fill";      *badge = @"CAR"; }      /* CallVehicle */
+    }
+    if (*sym1) return;
+    if ([l isEqual:@"⧉"])          { *sym1 = @"map.fill"; }
+    else if ([l isEqual:@"≡"])     { *sym1 = @"line.3.horizontal"; }
+    else if ([l isEqual:@"🎮"])    { *sym1 = @"gamecontroller.fill"; }
+    else if ([l isEqual:@"✎"])     { *sym1 = @"slider.horizontal.3"; }
+    else if ([l isEqual:@"⌨"])     { *sym1 = @"keyboard.fill"; }
+    else if ([l isEqual:@"CET"])   { *sym1 = @"terminal.fill";                      *badge = @"CET"; }
+    else if ([l isEqual:@"−"])     { *sym1 = @"minus"; }
+    else if ([l isEqual:@"+"])     { *sym1 = @"plus"; }
+    else if ([l isEqual:@"↺"])     { *sym1 = @"arrow.counterclockwise"; }
+    else if ([l isEqual:@"✓"])     { *sym1 = @"checkmark"; }
+    else if ([l isEqual:@"Esc"])   { *sym1 = @"escape";                             *badge = @"ESC"; }
+    else if ([l isEqual:@"Space"]) { *sym1 = @"space";                              *badge = @"SPC"; }
+    else if ([l isEqual:@"Enter"]) { *sym1 = @"return";                             *badge = @"ENT"; }
+}
+static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode);
+/* a press only swaps a ready image: rendering one (text, glyphs, glow) on every press and release ran on the thread that
+   also drives the game loop - a small hitch per tap */
+static UIImage *MSCyberRenderIcon(MSCtl *c, BOOL on, BOOL sel, int mode) {
+    static NSCache *cache; if (!cache) { cache = [NSCache new]; cache.countLimit = 400; }
+    NSString *key = [NSString stringWithFormat:@"%@|%d|%.2f|%d%d|%d", c.label, (int)c.kind, c.r, on, sel, mode];
+    UIImage *img = [cache objectForKey:key];
+    if (!img) { img = MSCyberRenderIconNow(c, on, sel, mode); if (img) [cache setObject:img forKey:key]; }
+    return img;
+}
+static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
+    CGFloat r = c.r; if (r < 4) return nil;
+    NSString *s1 = nil, *s2 = nil, *badge = nil;
+    MSCyberIconsForLabel(c.label, mode, &s1, &s2, &badge);
+    UIColor *accent = sel ? [UIColor colorWithRed:0.99 green:0.93 blue:0.04 alpha:1] : MSCyberAccent(c.label, c.kind, mode);
+    UIColor *fg1 = on ? UIColor.whiteColor : [UIColor colorWithWhite:1 alpha:0.96];
+    UIColor *fg2 = on ? UIColor.whiteColor : [UIColor colorWithWhite:0.93 alpha:0.88];
+    UIColor *slashCol = on ? UIColor.whiteColor : MSCyberSlashColor(accent);
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = MSPhoneScreen().scale; fmt.opaque = NO;
+    UIGraphicsImageRenderer *ren = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(2 * r, 2 * r) format:fmt];
+    return [ren imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGContextRef cg = ctx.CGContext;
+        void (^drawIcon)(NSString *, CGPoint, CGFloat, CGFloat, CGFloat, UIColor *) = ^(NSString *name, CGPoint pt, CGFloat maxW, CGFloat maxH, CGFloat symPt, UIColor *tint) {
+            if (!name) return;
+            if (MSCyberDrawCustomGlyph(cg, name, pt, fmin(maxW, maxH) * 0.5, tint, on ? UIColor.whiteColor : accent)) return;
+            UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:symPt weight:UIImageSymbolWeightBold];
+            UIImage *img = [[UIImage systemImageNamed:name withConfiguration:cfg] imageWithTintColor:tint renderingMode:UIImageRenderingModeAlwaysOriginal];
+            if (!img) return;
+            CGSize sz = img.size; if (sz.width <= 0 || sz.height <= 0) return;
+            CGFloat k = fmin(1.0, fmin(maxW / sz.width, maxH / sz.height));
+            CGFloat w = sz.width * k, h = sz.height * k;
+            [img drawInRect:CGRectMake(pt.x - w * 0.5, pt.y - h * 0.5, w, h)];
+        };
+        CGFloat iconCY = badge ? r * 0.84 : r;
+        if (s1 && s2) {
+            CGFloat symPt = fmax(7.6, r * 0.39);
+            CGFloat boxW = r * 0.62, boxH = r * 0.58;
+            drawIcon(s1, CGPointMake(r - r * 0.31, iconCY - r * 0.16), boxW, boxH, symPt, fg1);
+            drawIcon(s2, CGPointMake(r + r * 0.31, iconCY + r * 0.16), boxW, boxH, symPt, fg2);
+            /* crisp Cyberpunk diagonal "/" separator */
+            CGContextSaveGState(cg);
+            CGContextSetStrokeColorWithColor(cg, slashCol.CGColor);
+            CGContextSetLineWidth(cg, fmax(1.3, r * 0.065));
+            CGContextSetLineCap(cg, kCGLineCapButt);
+            CGContextMoveToPoint(cg, r + r * 0.13, iconCY - r * 0.30);
+            CGContextAddLineToPoint(cg, r - r * 0.13, iconCY + r * 0.30);
+            CGContextStrokePath(cg);
+            CGContextRestoreGState(cg);
+        } else if (s1) {
+            CGFloat symPt = fmax(9.5, r * (badge ? 0.56 : 0.62));
+            CGFloat box = r * (badge ? 0.90 : 1.00);
+            drawIcon(s1, CGPointMake(r, iconCY), box, box * 0.92, symPt, fg1);
+        } else if (c.label.length) {
+            UIFont *f = [UIFont monospacedSystemFontOfSize:fmax(9.0, r * 0.48) weight:UIFontWeightHeavy];
+            NSDictionary *at = @{ NSFontAttributeName: f, NSForegroundColorAttributeName: fg1 };
+            CGSize sz = [c.label sizeWithAttributes:at];
+            [c.label drawAtPoint:CGPointMake(r - sz.width * 0.5, r - sz.height * 0.5) withAttributes:at];
+        }
+        if (badge.length) {
+            CGFloat bfs = fmax(6.0, fmin(8.6, r * 0.27));
+            UIFont *bf = [UIFont monospacedSystemFontOfSize:bfs weight:UIFontWeightHeavy];
+            UIColor *bcol = on ? UIColor.whiteColor : accent;
+            NSDictionary *at = @{ NSFontAttributeName: bf, NSForegroundColorAttributeName: bcol };
+            CGSize sz = [badge sizeWithAttributes:at];
+            CGFloat by = r * 1.88 - sz.height;
+            [badge drawAtPoint:CGPointMake(r - sz.width * 0.5, by) withAttributes:at];
+        }
+    }];
+}
 
 @interface MSPadView : UIView @end
 @implementation MSPadView {
@@ -5092,7 +5780,11 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool, MSCtlKeyboard, MS
     CGPoint _lookC; UIImpactFeedbackGenerator *_tap; BOOL _tapOn;
     BOOL _editing, _force, _selStick; MSCtl *_sel; UITouch *_dragT; CGPoint _dragOff;   /* touch layout editor */
     BOOL _ovOnly; int _ovState;      /* CET overlay: only "CET" (and the keyboard button while it is open) on screen */
+    int _padMode; double _lastStatePoll;                               /* Auto-detected: On-Foot / Weapon / Car */
+    BOOL _faceOff;                   /* car layout: A/B/X/Y are spread out, each its own button (no diamond) */
+    UITouch *_shootTouch; CGPoint _shootLast, _shootStart; BOOL _shootAiming, _autoADS;   /* Auto-ADS + drag-to-aim on RT with weapon */
 }
+- (MSCtl *)msCtlLabeled:(NSString *)l { for (MSCtl *c in _ctls) if ([c.label isEqual:l]) return c; return nil; }
 /* CET overlay: is this control off the screen? "CET" exists once CET asked for it (MSOverlaySetToggleHandler). While
    the overlay is open, or the pad is hidden for a controller or mouse, only "CET" is left - plus the keyboard button
    while the overlay is open. */
@@ -5104,7 +5796,7 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool, MSCtlKeyboard, MS
 /* a short tap on each press, like DK Bananza's pad (start screen "Touch vibration", CyPortTouchHaptics) */
 - (void)msFeel { if (!_tapOn) return; [_tap impactOccurredWithIntensity:0.6]; [_tap prepare]; }
 /* the A/B/X/Y diamond takes a touch anywhere near it; the key is the nearest one, and sliding the finger switches keys */
-- (BOOL)msInFace:(CGPoint)p { return !_hiddenByUser && g_pad && hypot(p.x - _faceC.x, p.y - _faceC.y) <= _faceGap + _faceR * 1.6; }
+- (BOOL)msInFace:(CGPoint)p { return !_hiddenByUser && g_pad && !_faceOff && hypot(p.x - _faceC.x, p.y - _faceC.y) <= _faceGap + _faceR * 1.6; }
 - (BOOL)msIsFace:(MSCtl *)c { return c.button && (c.button == g_pad.buttonA || c.button == g_pad.buttonB || c.button == g_pad.buttonX || c.button == g_pad.buttonY); }
 - (MSCtl *)msFaceAt:(CGPoint)p {
     MSCtl *best = nil; CGFloat bd = 1e9;
@@ -5127,8 +5819,12 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool, MSCtlKeyboard, MS
     CGFloat R = 60, dx = p.x - _lookC.x, dy = p.y - _lookC.y, d = hypot(dx, dy);
     if (d > R) { _lookC.x = p.x - dx * R / d; _lookC.y = p.y - dy * R / d; dx = p.x - _lookC.x; dy = p.y - _lookC.y; d = R; }
     double full = R * 0.8 * 1.5 / MSLookSensitivity(); if (full > R) full = R; if (full < 12) full = 12;
-    CGFloat dz = R * 0.08; float x = 0, y = 0;
-    if (d > dz) { CGFloat m = fmin((d - dz) / (full - dz), 1) / d; x = dx * m; y = -dy * m; }
+    /* The game squares small right-stick values, so a linear tilt left fine aiming dead and then turned fast all at once.
+       A power curve (LookStickCurve, default 0.7; 1 = linear) evens it out: small tilts turn slowly but visibly, the
+       speed grows steadily with the tilt. Small dead zone so a resting thumb doesn't drift. */
+    static double curve = -1; if (curve < 0) { curve = MSCfgD(@"LookStickCurve", 0.7); if (curve < 0.3) curve = 0.3; if (curve > 1.5) curve = 1.5; }
+    CGFloat dz = R * 0.06; float x = 0, y = 0;
+    if (d > dz) { CGFloat t = fmin((d - dz) / (full - dz), 1), m = pow(t, curve) / d; x = dx * m; y = -dy * m; }
     MSPadSetStick(g_pad.rightThumbstick, x, y);
     [CATransaction begin]; [CATransaction setDisableActions:YES];
     [self msDrawStick:_rBase knob:_rKnob at:_lookC offset:CGPointMake(dx, dy) r:R];
@@ -5164,16 +5860,29 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool, MSCtlKeyboard, MS
     { MSCtl *ov = [MSCtl new]; ov.kind = MSCtlOverlay; ov.label = @"CET"; [_ctls addObject:ov]; g_ovKeyInput = _keyInput; }   /* CET overlay */
     for (NSString *l in @[ @"−", @"+", @"↺", @"✓" ]) { MSCtl *x = [MSCtl new]; x.kind = MSCtlTool; x.label = l; [_ctls addObject:x]; }
     for (MSCtl *c in _ctls) {
-        c.shape = [CAShapeLayer layer]; c.shape.lineWidth = 1.5; [self.layer addSublayer:c.shape];
-        c.text = [CATextLayer layer]; c.text.contentsScale = MSPhoneScreen().scale; c.text.alignmentMode = kCAAlignmentCenter;
-        c.text.foregroundColor = [UIColor colorWithWhite:1 alpha:0.85].CGColor; c.text.font = (__bridge CFTypeRef)[UIFont systemFontOfSize:14 weight:UIFontWeightBold];
-        [self.layer addSublayer:c.text];
+        c.shape = [CAShapeLayer layer]; c.shape.lineWidth = 1.6; c.shape.lineJoin = kCALineJoinMiter;
+        c.shape.shadowOffset = CGSizeZero;
+        [self.layer addSublayer:c.shape];
+        c.accent = [CAShapeLayer layer]; c.accent.fillColor = UIColor.clearColor.CGColor; c.accent.lineWidth = 1.3; c.accent.lineCap = kCALineCapSquare;
+        [self.layer addSublayer:c.accent];
+        c.icon = [CALayer layer]; c.icon.contentsScale = MSPhoneScreen().scale; c.icon.contentsGravity = kCAGravityResizeAspect;
+        [self.layer addSublayer:c.icon];
     }
     _stickBase = [CAShapeLayer layer]; _stickKnob = [CAShapeLayer layer];
     _rBase = [CAShapeLayer layer]; _rKnob = [CAShapeLayer layer];
     for (CAShapeLayer *l in @[ _stickBase, _stickKnob, _rBase, _rKnob ]) [self.layer addSublayer:l];
-    for (CAShapeLayer *l in @[ _stickBase, _rBase ]) { l.fillColor = [UIColor colorWithWhite:1 alpha:0.08].CGColor; l.strokeColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor; l.lineWidth = 2; }
-    for (CAShapeLayer *l in @[ _stickKnob, _rKnob ]) l.fillColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
+    for (CAShapeLayer *l in @[ _stickBase, _rBase ]) {
+        l.fillColor = [UIColor colorWithRed:0.03 green:0.06 blue:0.11 alpha:0.28].CGColor;
+        l.strokeColor = [UIColor colorWithRed:0.0 green:0.94 blue:1.0 alpha:0.55].CGColor;
+        l.lineWidth = 1.8; l.shadowColor = [UIColor colorWithRed:0.0 green:0.94 blue:1.0 alpha:1].CGColor;
+        l.shadowOffset = CGSizeZero; l.shadowRadius = 4; l.shadowOpacity = 0.45;
+    }
+    for (CAShapeLayer *l in @[ _stickKnob, _rKnob ]) {
+        l.fillColor = [UIColor colorWithRed:0.0 green:0.94 blue:1.0 alpha:0.22].CGColor;
+        l.strokeColor = [UIColor colorWithRed:0.99 green:0.93 blue:0.04 alpha:0.90].CGColor;
+        l.lineWidth = 1.8; l.shadowColor = [UIColor colorWithRed:0.99 green:0.93 blue:0.04 alpha:1].CGColor;
+        l.shadowOffset = CGSizeZero; l.shadowRadius = 4; l.shadowOpacity = 0.55;
+    }
     if (!g_pad) { [_rBase removeFromSuperlayer]; [_rKnob removeFromSuperlayer]; _rHome = CGPointMake(-1000, -1000); }
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(msTick:)];
     _link.preferredFrameRateRange = CAFrameRateRangeMake(15, 30, 30);   /* runs on the game's thread: 30 Hz is plenty for the pad */
@@ -5215,17 +5924,49 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool, MSCtlKeyboard, MS
     } else {
         if (CGSizeEqualToSize(S, _laidOut) && !force) return; _laidOut = S;
         UIEdgeInsets in = self.safeAreaInsets; CGFloat L = MAX(in.left, 16), R = S.width - MAX(in.right, 16), H = S.height - MAX(in.bottom, 8), T = MAX(in.top, 8);
-        pos = @{
-            @"A": @[ @(R - 85), @(H - 40), @27 ],  @"B": @[ @(R - 35), @(H - 90), @27 ],  @"X": @[ @(R - 135), @(H - 90), @27 ], @"Y": @[ @(R - 85), @(H - 140), @27 ],
-            @"RT": @[ @(R - 40), @(T + 40), @30 ], @"RB": @[ @(R - 115), @(T + 34), @24 ],
-            @"LT": @[ @(L + 40), @(T + 40), @30 ], @"LB": @[ @(L + 115), @(T + 34), @24 ],
-            @"L3": @[ @(L + 24), @(H - 24), @20 ], @"R3": @[ @(R - 170), @(H - 22), @20 ],
-            @"▲": @[ @(L + 190), @(T + 22), @16 ], @"▼": @[ @(L + 190), @(T + 86), @16 ], @"◀": @[ @(L + 158), @(T + 54), @16 ], @"▶": @[ @(L + 222), @(T + 54), @16 ],
+        NSDictionary *common = @{   /* menu row and keyboard keys: the same in every mode */
             @"⧉": @[ @(S.width / 2 - 55), @(T + 20), @17 ], @"≡": @[ @(S.width / 2 + 55), @(T + 20), @17 ], @"🎮": @[ @(S.width / 2), @(T + 20), @17 ],
             @"Esc": @[ @(S.width / 2 - 120), @(T + 20), @19 ], @"Space": @[ @(S.width / 2 + 120), @(T + 20), @21 ], @"Enter": @[ @(S.width / 2 + 175), @(T + 20), @21 ],
         };
+        NSDictionary *mode;
+        CGPoint off = CGPointMake(-1000, -1000);                          /* not in this mode */
+        if (_padMode == MSPadModeCarCombat) {
+            /* driver combat: still GAS / BRAKE in the corner; FIRE (RB) big above them for the right thumb, AIM (LB)
+               and RELOAD (X) next to it, STOW (B) puts the weapon away */
+            mode = @{
+                @"RT": @[ @(R - 62), @(H - 70), @40 ], @"LT": @[ @(R - 165), @(H - 56), @32 ], @"RB": @[ @(R - 122), @(H - 170), @38 ],
+                @"LB": @[ @(R - 40), @(H - 232), @26 ], @"X": @[ @(R - 240), @(H - 128), @23 ], @"A": @[ @(R - 262), @(H - 42), @23 ],
+                @"R3": @[ @(R - 232), @(H - 212), @20 ], @"B": @[ @(R - 40), @(T + 112), @22 ], @"Y": @[ @(R - 108), @(T + 40), @22 ],
+                @"L3": @[ @(L + 24), @(H - 24), @20 ],
+                @"◀": @[ @(L + 112), @(T + 40), @19 ], @"▶": @[ @(R - 40), @(T + 40), @22 ], @"▲": @[ @(L + 40), @(T + 112), @19 ],
+                @"▼": @[ @(off.x), @(off.y), @16 ],
+            };
+        } else if (_padMode == MSPadModeCar) {
+            /* driving: right thumb rocks between GAS (biggest, bottom-right corner) and BRAKE, HANDBRAKE above them;
+               HORN within reach, EXIT up and away so it is not hit while driving; A/B/X/Y are separate buttons */
+            mode = @{
+                @"RT": @[ @(R - 62), @(H - 70), @44 ], @"LT": @[ @(R - 170), @(H - 56), @36 ], @"A": @[ @(R - 128), @(H - 158), @29 ],
+                @"X": @[ @(R - 262), @(H - 42), @23 ], @"R3": @[ @(R - 232), @(H - 128), @20 ],
+                @"B": @[ @(R - 40), @(H - 196), @23 ], @"Y": @[ @(R - 40), @(T + 112), @22 ], @"RB": @[ @(R - 108), @(T + 40), @22 ],
+                @"LB": @[ @(L + 40), @(T + 40), @24 ], @"L3": @[ @(L + 24), @(H - 24), @20 ],
+                @"◀": @[ @(L + 112), @(T + 40), @19 ], @"▶": @[ @(R - 40), @(T + 40), @22 ], @"▲": @[ @(L + 40), @(T + 112), @19 ],
+                @"▼": @[ @(off.x), @(off.y), @16 ],                            /* zoom out: no use while driving */
+            };
+        } else {
+            /* on foot / gun: A/B/X/Y diamond under the right thumb, the attack button (RT: FIRE with a gun, big) next to it
+               where the thumb rests, LT (ADS / block) and the gadget above; scan and the d-pad on the left */
+            BOOL gun = _padMode == MSPadModeGun;
+            mode = @{
+                @"A": @[ @(R - 82), @(H - 40), @26 ], @"B": @[ @(R - 34), @(H - 86), @26 ], @"X": @[ @(R - 130), @(H - 86), @26 ], @"Y": @[ @(R - 82), @(H - 132), @26 ],
+                @"RT": @[ @(R - 205), @(H - 118), gun ? @40 : @32 ], @"LT": @[ @(R - 150), @(H - 208), gun ? @30 : @26 ],
+                @"RB": @[ @(R - 50), @(H - 196), @22 ], @"R3": @[ @(R - 262), @(H - 36), @20 ],
+                @"LB": @[ @(L + 40), @(T + 40), @24 ], @"L3": @[ @(L + 24), @(H - 24), @20 ],
+                @"▲": @[ @(L + 150), @(T + 22), @16 ], @"▼": @[ @(L + 150), @(T + 86), @16 ], @"◀": @[ @(L + 118), @(T + 54), @16 ], @"▶": @[ @(L + 182), @(T + 54), @16 ],
+            };
+        }
+        NSMutableDictionary *pm = [common mutableCopy]; [pm addEntriesFromDictionary:mode]; pos = pm;
         _lHome = CGPointMake(L + 115, H - 105); _rHome = CGPointMake(-1000, -1000);   /* no fixed right stick: the right side is the camera */
-        _faceC = CGPointMake(R - 85, H - 90); _faceGap = 50; _faceR = 27;               /* the A/B/X/Y diamond's centre (see pos) */
+        _faceC = CGPointMake(R - 82, H - 86); _faceGap = 46; _faceR = 26;               /* the A/B/X/Y diamond's centre (see pos) */
         g_stickR = 60;
     }
     {   /* the layout editor's own buttons, then the player's saved layout for this screen size (✎ editor) */
@@ -5245,6 +5986,7 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool, MSCtlKeyboard, MS
         pos = m;
         /* the A/B/X/Y diamond (msFaceAt) from where the four buttons are now */
         NSArray *fa = pos[@"A"], *fb = pos[@"B"], *fx = pos[@"X"], *fy = pos[@"Y"];
+        _faceOff = (_padMode == MSPadModeCar || _padMode == MSPadModeCarCombat) && !MSIsDuo();
         if (fa && fb && fx && fy) {
             CGPoint c = CGPointMake(([fa[0] doubleValue] + [fb[0] doubleValue] + [fx[0] doubleValue] + [fy[0] doubleValue]) / 4,
                                     ([fa[1] doubleValue] + [fb[1] doubleValue] + [fx[1] doubleValue] + [fy[1] doubleValue]) / 4);
@@ -5262,20 +6004,26 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool, MSCtlKeyboard, MS
     [CATransaction commit];
 }
 - (void)msPlace:(MSCtl *)c {
-    c.shape.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(c.center.x - c.r, c.center.y - c.r, 2 * c.r, 2 * c.r)].CGPath;
-    CGFloat fs = c.label.length > 2 ? 9 : c.r < 20 ? 11 : 14; c.text.fontSize = fs; c.text.frame = CGRectMake(c.center.x - c.r, c.center.y - fs * 0.62, 2 * c.r, fs * 1.3);
-    c.text.string = c.label; [self msPaint:c];
+    CGPathRef frame = MSCyberFramePath(c.center, c.r).CGPath;
+    c.shape.path = frame; c.shape.shadowPath = frame;
+    c.accent.path = MSCyberAccentPath(c.center, c.r).CGPath;
+    c.icon.frame = CGRectMake(c.center.x - c.r, c.center.y - c.r, 2 * c.r, 2 * c.r);
+    [self msPaint:c];
 }
 /* ---- touch layout editor (✎): drag a button or the move stick, − / + resize the one picked, ↺ back to the default
    layout, ✓ saves. Saved per screen size (an iPhone Duo folded and unfolded keep their own), as fractions of it.
    Idea from aledemo82's touch control editor (PR #12). */
-- (NSString *)msLayoutKey { CGSize S = self.bounds.size; return [NSString stringWithFormat:@"CyPortTouchLayout-%.0fx%.0f", S.width, S.height]; }
+- (NSString *)msLayoutKey {                     /* one saved layout per mode (the old mode-less key is not read any more) */
+    CGSize S = self.bounds.size;
+    NSString *m = _padMode == MSPadModeCarCombat ? @"carcombat-" : _padMode == MSPadModeCar ? @"car-" : _padMode == MSPadModeGun ? @"gun-" : @"foot-";
+    return [NSString stringWithFormat:@"CyPortTouchLayout-%@%.0fx%.0f", m, S.width, S.height];
+}
 - (void)msSetEditing:(BOOL)on {
     if (on) [self msReleaseAll];
     _editing = on; _sel = nil; _selStick = NO; _dragT = nil;
     [CATransaction begin]; [CATransaction setDisableActions:YES];
     for (MSCtl *x in _ctls) [self msPaint:x];
-    _stickBase.strokeColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
+    _stickBase.strokeColor = [UIColor colorWithRed:0.0 green:0.94 blue:1.0 alpha:0.55].CGColor;
     [CATransaction commit];
     MSLogf(@"touch controls: layout editor %@", on ? @"open" : @"closed");
 }
@@ -5312,7 +6060,7 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool, MSCtlKeyboard, MS
             if (_sel || _selStick) _dragT = t;
             [CATransaction begin]; [CATransaction setDisableActions:YES];
             if (old) [self msPaint:old]; if (_sel) [self msPaint:_sel];
-            _stickBase.strokeColor = (_selStick ? [UIColor colorWithRed:0.99 green:0.93 blue:0.04 alpha:1] : [UIColor colorWithWhite:1 alpha:0.35]).CGColor;
+            _stickBase.strokeColor = (_selStick ? [UIColor colorWithRed:0.99 green:0.93 blue:0.04 alpha:1] : [UIColor colorWithRed:0.0 green:0.94 blue:1.0 alpha:0.55]).CGColor;
             [CATransaction commit];
         } else if (t == _dragT) {
             CGSize S = self.bounds.size; CGPoint q = CGPointMake(fmax(0, fmin(p.x + _dragOff.x, S.width)), fmax(0, fmin(p.y + _dragOff.y, S.height)));
@@ -5325,18 +6073,63 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool, MSCtlKeyboard, MS
     }
 }
 - (void)msDrawStick:(CAShapeLayer *)b knob:(CAShapeLayer *)k at:(CGPoint)p offset:(CGPoint)o r:(CGFloat)r {
-    b.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(p.x - r, p.y - r, 2 * r, 2 * r)].CGPath;
-    CGFloat kr = r * 0.4; k.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(p.x + o.x - kr, p.y + o.y - kr, 2 * kr, 2 * kr)].CGPath;
-    b.hidden = k.hidden = _hiddenByUser || _ovOnly;
+    /* The paths are built once per size around (0,0) and the layers only move (position): rebuilding both paths on every
+       finger move, with glow shadows and no shadowPath, had iOS's render server work out the shadows again each frame -
+       GPU time the game was short of, and the sticks trailed the thumb. Callers disable implicit animations. */
+    if ([[b valueForKey:@"msR"] doubleValue] != r) {
+        /* Cyberpunk tactical HUD reticle base: chamfered octagon + 4 cardinal ticks */
+        UIBezierPath *bp = MSCyberFramePath(CGPointZero, r);
+        CGFloat s = r * 0.94, tk = fmax(5.0, r * 0.16);
+        [bp moveToPoint:CGPointMake(0, -s)]; [bp addLineToPoint:CGPointMake(0, -s + tk)];
+        [bp moveToPoint:CGPointMake(0, s)]; [bp addLineToPoint:CGPointMake(0, s - tk)];
+        [bp moveToPoint:CGPointMake(-s, 0)]; [bp addLineToPoint:CGPointMake(-s + tk, 0)];
+        [bp moveToPoint:CGPointMake(s, 0)]; [bp addLineToPoint:CGPointMake(s - tk, 0)];
+        b.bounds = CGRectZero; b.path = bp.CGPath; b.shadowPath = MSCyberFramePath(CGPointZero, r).CGPath;
+        /* Chamfered octagon knob with center crosshair */
+        CGFloat kr = r * 0.42, ch = fmax(3.5, kr * 0.28);
+        UIBezierPath *kpth = MSCyberFramePath(CGPointZero, kr);
+        [kpth moveToPoint:CGPointMake(-ch, 0)]; [kpth addLineToPoint:CGPointMake(ch, 0)];
+        [kpth moveToPoint:CGPointMake(0, -ch)]; [kpth addLineToPoint:CGPointMake(0, ch)];
+        k.bounds = CGRectZero; k.path = kpth.CGPath; k.shadowPath = MSCyberFramePath(CGPointZero, kr).CGPath;
+        [b setValue:@(r) forKey:@"msR"];
+    }
+    if (!CGPointEqualToPoint(b.position, p)) b.position = p;
+    k.position = CGPointMake(p.x + o.x, p.y + o.y);
+    BOOL hide = _hiddenByUser || _ovOnly;
+    if (b.hidden != hide) b.hidden = k.hidden = hide;
 }
 - (BOOL)msNear:(CGPoint)p to:(CGPoint)c r:(CGFloat)r { CGFloat dx = p.x - c.x, dy = p.y - c.y; return dx * dx + dy * dy <= r * r; }
 - (void)msPaint:(MSCtl *)c {
-    BOOL on = c.touch != nil, hide = [self msCtlHidden:c];
-    c.shape.hidden = c.text.hidden = hide;
-    c.shape.fillColor = [UIColor colorWithWhite:1 alpha:on ? 0.45 : c.kind == MSCtlTool ? 0.3 : 0.12].CGColor;
-    c.shape.strokeColor = (c == _sel ? [UIColor colorWithRed:0.99 green:0.93 blue:0.04 alpha:1] : [UIColor colorWithWhite:1 alpha:_editing ? 0.8 : 0.4]).CGColor;
-    c.shape.lineWidth = c == _sel ? 3 : 1.5;
-    if (c.kind == MSCtlToggle) c.shape.opacity = c.text.opacity = _hiddenByUser ? 0.4 : 1;
+    /* no implicit animations: a press lit up over Core Animation's default 0.25 s fade, so the button looked late */
+    [CATransaction begin]; [CATransaction setDisableActions:YES];
+    [self msPaintNow:c];
+    [CATransaction commit];
+}
+- (void)msPaintNow:(MSCtl *)c {
+    BOOL on = c.touch != nil || ([c.label isEqual:@"LT"] && _autoADS);
+    BOOL sel = (c == _sel), hide = [self msCtlHidden:c];
+    c.shape.hidden = c.accent.hidden = c.icon.hidden = hide;
+    UIColor *accent = sel ? [UIColor colorWithRed:0.99 green:0.93 blue:0.04 alpha:1] : MSCyberAccent(c.label, c.kind, _padMode);
+    if (on) {
+        c.shape.fillColor = [accent colorWithAlphaComponent:0.38].CGColor;
+        c.shape.strokeColor = accent.CGColor;
+        c.shape.lineWidth = 2.2;
+        c.shape.shadowColor = accent.CGColor; c.shape.shadowRadius = 8; c.shape.shadowOpacity = 0.95;
+        c.accent.strokeColor = [UIColor colorWithWhite:1 alpha:0.9].CGColor;
+    } else {
+        c.shape.fillColor = [UIColor colorWithRed:0.03 green:0.05 blue:0.09 alpha:c.kind == MSCtlTool ? 0.68 : 0.48].CGColor;
+        c.shape.strokeColor = [accent colorWithAlphaComponent:sel ? 1.0 : (_editing ? 0.92 : 0.72)].CGColor;
+        c.shape.lineWidth = sel ? 2.8 : 1.6;
+        c.shape.shadowColor = accent.CGColor; c.shape.shadowRadius = sel ? 7 : 3.5; c.shape.shadowOpacity = sel ? 0.9 : 0.42;
+        c.accent.strokeColor = [accent colorWithAlphaComponent:0.42].CGColor;
+    }
+    int st = (on ? 2 : 0) | (sel ? 4 : 0) | ((_padMode & 3) << 3) | 1;
+    if (c.renderedR != c.r || c.renderedState != st) {
+        UIImage *img = MSCyberRenderIcon(c, on, sel, _padMode);
+        c.icon.contents = (__bridge id)img.CGImage;
+        c.renderedR = c.r; c.renderedState = st;
+    }
+    if (c.kind == MSCtlToggle) c.shape.opacity = c.accent.opacity = c.icon.opacity = _hiddenByUser ? 0.4 : 1;
 }
 - (MSCtl *)msCtlAt:(CGPoint)p {
     for (MSCtl *c in _ctls) {
@@ -5406,6 +6199,13 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool, MSCtlKeyboard, MS
         if ((!c || [self msIsFace:c]) && [self msInFace:p]) { [self msFaceTouch:t to:[self msFaceAt:p]]; continue; }
         if (c) {
             c.touch = t; MSPadSetButton(c.button, 1); if (c.dpadX || c.dpadY) [self msSyncDpad]; if (c.key) MSKey((GCKeyCode)c.key, YES);
+            if (g_pad && (([c.label isEqual:@"RT"] && _padMode == MSPadModeGun) || ([c.label isEqual:@"RB"] && _padMode == MSPadModeCarCombat))) {
+                /* Weapon in hand: drag-to-aim while holding Shoot (RT; RB in driver combat), on foot also Auto-ADS (LT) */
+                _shootTouch = t; _shootLast = p; _shootStart = p; _shootAiming = NO; _autoADS = _padMode == MSPadModeGun;
+                if (_autoADS) MSPadSetButton(g_pad.leftTrigger, 1);
+                if (!_lookTouch && MSLookMode() == 2) _lookC = p;
+                MSCtl *lt = [self msCtlLabeled:@"LT"]; if (lt) [self msPaint:lt];
+            }
             [self msPaint:c]; [self msFeel]; continue;
         }
         if (!_rTouch && [self msNear:p to:_rHome r:80]) { _rTouch = t; _stickT0 = t.timestamp; _stickP0 = p; _stickMax = 0; [self msRightStick:p]; continue; }
@@ -5428,6 +6228,27 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool, MSCtlKeyboard, MS
     for (UITouch *t in ts) {
         CGPoint p = [t locationInView:self];
         if (t == _moveTouch || t == _rTouch) _stickMax = MAX(_stickMax, hypot(p.x - _stickP0.x, p.y - _stickP0.y));
+        if (t == _shootTouch) {
+            /* Dragging the shoot finger in Gun mode aims the camera without letting go of RT or Auto-ADS */
+            if (!_lookTouch) {
+                if (!_shootAiming && hypot(p.x - _shootStart.x, p.y - _shootStart.y) > 4) {
+                    _shootAiming = YES;
+                    if (MSLookMode() == 2 && g_pad) { _lookC = p; _rBase.opacity = _rKnob.opacity = 1; }
+                }
+                if (_shootAiming) {
+                    if (MSLookMode() == 2 && g_pad) {
+                        [self msLookStick:p];
+                    } else {
+                        static double sScale; if (!sScale) sScale = MSCfgD(@"LookMouseScale", 2.0) * MSLookSensitivity();
+                        double k = g_lookStick ? 1 : sScale * _lookSpeed;
+                        CGPoint q = p; NSArray *cs = [e coalescedTouchesForTouch:t]; if (cs.count) q = [cs.lastObject locationInView:self];
+                        MSLookAdd(CGPointMake((q.x - _shootLast.x) * k, (q.y - _shootLast.y) * k));
+                        _shootLast = q; _lookMoved = g_lookFingerAt = CACurrentMediaTime();
+                    }
+                }
+            }
+            continue;
+        }
         if ([_faceOf objectForKey:t]) { [self msFaceTouch:t to:[self msInFace:p] || hypot(p.x - _faceC.x, p.y - _faceC.y) < _faceGap + _faceR * 2.2 ? [self msFaceAt:p] : nil]; continue; }
         if (t == _lookTouch && MSLookMode() == 2 && g_pad) { [self msLookStick:p]; continue; }
         if (t == _moveTouch) [self msLeftStick:p];
@@ -5458,7 +6279,11 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool, MSCtlKeyboard, MS
     _wasd = want;
 }
 - (void)msLeftStick:(CGPoint)p {
-    CGFloat R = g_stickR, dx = p.x - _moveOrigin.x, dy = p.y - _moveOrigin.y, len = hypot(dx, dy), k = len > R ? R / len : 1;
+    CGFloat R = g_stickR, dx = p.x - _moveOrigin.x, dy = p.y - _moveOrigin.y, len = hypot(dx, dy);
+    /* past the ring the centre comes along (like the camera stick and DK Bananza's pad): turning the other way answers at
+       once instead of after the thumb has travelled back to the ring. It goes home when the thumb lifts. */
+    if (len > R) { _moveOrigin.x = p.x - dx * R / len; _moveOrigin.y = p.y - dy * R / len; dx = p.x - _moveOrigin.x; dy = p.y - _moveOrigin.y; len = R; }
+    CGFloat k = 1;
     /* like DK Bananza's stick: a small dead zone (a resting thumb doesn't creep), full tilt at 80% of the ring */
     float sx = 0, sy = 0; CGFloat d = len * k, dz = R * 0.1, full = R * 0.8;
     if (d > dz) { CGFloat m = fmin((d - dz) / (full - dz), 1) / len; sx = dx * m; sy = -dy * m; }
@@ -5475,7 +6300,33 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool, MSCtlKeyboard, MS
     [self msDrawStick:_rBase knob:_rKnob at:_rHome offset:CGPointMake(dx * k, dy * k) r:55];
     [CATransaction commit];
 }
-- (void)msRelease:(MSCtl *)c { c.touch = nil; MSPadSetButton(c.button, 0); if (c.key) MSKey((GCKeyCode)c.key, NO); if (c.dpadX || c.dpadY) [self msSyncDpad]; [self msPaint:c]; }
+- (void)msRelease:(MSCtl *)c {
+    BOOL wasShoot = _shootTouch && c.touch == _shootTouch;
+    c.touch = nil;
+    if (c.button == g_pad.leftTrigger && _autoADS && !wasShoot) {
+        /* keep LT held while Auto-ADS on RT is still active */
+    } else {
+        MSPadSetButton(c.button, 0);
+    }
+    if (wasShoot) {
+        _shootTouch = nil;
+        if (_shootAiming && !_lookTouch) {
+            _shootAiming = NO; g_lookFingerAt = 0;
+            if (MSLookMode() == 2 && g_pad) { MSPadSetStick(g_pad.rightThumbstick, 0, 0); _rBase.hidden = _rKnob.hidden = YES; }
+        } else {
+            _shootAiming = NO;
+        }
+        if (_autoADS) {
+            _autoADS = NO;
+            MSCtl *lt = [self msCtlLabeled:@"LT"];
+            if (!lt.touch) MSPadSetButton(g_pad.leftTrigger, 0);
+            if (lt) [self msPaint:lt];
+        }
+    }
+    if (c.key) MSKey((GCKeyCode)c.key, NO);
+    if (c.dpadX || c.dpadY) [self msSyncDpad];
+    [self msPaint:c];
+}
 - (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     if (_editing && e) { [self msEditTouches:ts phase:2]; return; }
     for (UITouch *t in ts) {
@@ -5524,7 +6375,34 @@ typedef enum { MSCtlButton, MSCtlToggle, MSCtlEdit, MSCtlTool, MSCtlKeyboard, MS
         _stickBase.opacity = _stickKnob.opacity = _rBase.opacity = _rKnob.opacity = op; [CATransaction commit]; }
     /* camera look is driven from touchesMoved; here it only stops when the finger rests */
     double now = CACurrentMediaTime();
-    (void)now;
+    /* Poll REDengine player state on the game thread (~6.5 Hz) to auto-switch Car / Weapon / On-Foot controls */
+    if (now - _lastStatePoll > 0.15 && !atomic_exchange(&g_statePollBusy, 1)) {
+        _lastStatePoll = now;
+        MSGameAsync(^{ MSPollPlayerState(); });
+    }
+    int am = atomic_load(&g_autoPadMode);
+    if (am != _padMode) {
+        _padMode = am;
+        if (am != MSPadModeGun && _autoADS) {
+            _autoADS = NO; _shootTouch = nil; _shootAiming = NO;
+            MSCtl *lt = [self msCtlLabeled:@"LT"]; if (!lt.touch) MSPadSetButton(g_pad.leftTrigger, 0);
+            if (MSLookMode() == 2 && g_pad && !_lookTouch) { MSPadSetStick(g_pad.rightThumbstick, 0, 0); _rBase.hidden = _rKnob.hidden = YES; }
+        }
+        /* buttons move with the mode: let go of the ones held (the move stick and camera finger stay), then the
+           mode's layout (not while the layout editor is open: it edits the layout it opened with) */
+        if (!_editing) {
+            NSMutableSet *held = [NSMutableSet set];
+            for (MSCtl *c in _ctls) if (c.touch && c.kind == MSCtlButton) [held addObject:c.touch];
+            for (UITouch *t in _faceOf) [held addObject:t];
+            if (held.count) [self touchesEnded:held withEvent:nil];
+            for (MSCtl *c in _ctls) if (c.touch && c.kind == MSCtlButton) [self msRelease:c];
+            _force = YES; [self msLayout];
+            MSLogf(@"touch controls: %@ layout", am == MSPadModeCarCombat ? @"car combat" : am == MSPadModeCar ? @"driving" : am == MSPadModeGun ? @"gun" : @"on-foot");
+        }
+        [CATransaction begin]; [CATransaction setDisableActions:YES];
+        for (MSCtl *x in _ctls) [self msPaint:x];
+        [CATransaction commit];
+    }
 }
 @end
 
@@ -6432,6 +7310,13 @@ static void MSStartReadProgress(void) {
                 reliefGap = got >= ((size_t)16 << 20) ? 3 : fmin(reliefGap * 2, 60);
                 if (reliefN++ < 20) MSLogf(@"memory: %@%.0f MB left before iOS's limit (footprint %.0f MB) - released %.0f MB of free malloc pages in %.1f ms, next try in %.0f s",
                                            warned ? @"iOS warning, " : @"only ", avail / 1048576.0, mem, got / 1048576.0, took * 1000, reliefGap);
+            }
+            /* near the limit: where the memory is, without Diagnostics = YES (issue #38: killed at 8 GB with mods, the log
+               couldn't say what grew) - at most 3 times a run, a minute apart */
+            static double lastBreakdown; static int breakdowns;
+            if (avail && avail < ((size_t)400 << 20) && breakdowns < 3 && now - lastBreakdown > 60 && fr > 300) {
+                lastBreakdown = now; breakdowns++;
+                MSLogf(@"memory: close to iOS's limit - %@ | pools:%@", MSMemoryBreakdown(), MSPoolUsage());
             }
             if (tick % 2 == 1) { fps = (fr - frLast) / (now - frT); frLast = fr; frT = now; }
             if (tick % 10 == 9) {
@@ -7663,7 +8548,80 @@ void *ms_dlopen(const char *path, int mode) {
     }
     return real(path, mode);
 }
+/* Phantom Liberty (issue #33): the game asks GOG Galaxy whether the DLC is owned (Apps()->IsDlcOwned, answered through
+   a listener in ProcessData) and installed (Apps()->IsDlcInstalled: a goggame-1256837418.info next to the game). Not
+   signed in to Galaxy, the ownership check always fails, and a Steam / App Store copy has no goggame file - so with
+   every ep1 archive on the phone the game started as if Phantom Liberty weren't there. libGalaxy's AppsFacade vtable
+   (same offsets in the 2.31a, 2.5 and 2.51 copies, code checked before patching) gets two answers: installed and
+   owned = the ep1 data is in archive/Mac/ep1; the owned answer reaches the listener at the next ProcessData (the
+   thread Galaxy would answer on). Other products still go to Galaxy. GalaxyDLC = NO turns it off. */
+#include <mach-o/getsect.h>
+static const unsigned long long kMSGogPhantomLiberty = 1256837418ULL;
+static BOOL (*g_galaxyIsDlcInstalled)(void *, unsigned long long);
+static void (*g_galaxyIsDlcOwned)(void *, unsigned long long, void *);
+static BOOL MSPhantomLibertyOnDisk(void) {
+    NSString *root = g_root; if (!root) return NO;
+    for (NSString *mac in @[ @"archive/Mac/ep1", @"archive/mac/ep1" ]) {
+        NSString *d = [root stringByAppendingPathComponent:mac];
+        if (!access([d stringByAppendingPathComponent:@"ep1_2_gamedata.archive"].fileSystemRepresentation, R_OK) &&
+            !access([d stringByAppendingPathComponent:@"ep1_1_nightcity.archive"].fileSystemRepresentation, R_OK)) return YES;
+    }
+    return NO;
+}
+static BOOL ms_galaxyIsDlcInstalled(void *self, unsigned long long product) {
+    if (product == kMSGogPhantomLiberty && MSPhantomLibertyOnDisk()) {
+        static int said; if (!said++) MSLogf(@"GOG Galaxy: Phantom Liberty installed - yes (archive/Mac/ep1 is on the phone)");
+        return YES;
+    }
+    return g_galaxyIsDlcInstalled ? g_galaxyIsDlcInstalled(self, product) : NO;
+}
+static os_unfair_lock g_dlcLock = OS_UNFAIR_LOCK_INIT;
+static struct { void *listener; unsigned long long product; } g_dlcAnswers[8]; static _Atomic int g_dlcAnswerN;
+static void ms_galaxyIsDlcOwned(void *self, unsigned long long product, void *listener) {
+    BOOL ours = product == kMSGogPhantomLiberty && MSPhantomLibertyOnDisk();
+    MSLogf(@"GOG Galaxy: game asks whether DLC %llu is owned%@", product, ours ? @" - yes (Phantom Liberty data on the phone)" : @" - asked GOG Galaxy");
+    if (ours && listener) {
+        os_unfair_lock_lock(&g_dlcLock);
+        int n = g_dlcAnswerN; if (n < 8) { g_dlcAnswers[n].listener = listener; g_dlcAnswers[n].product = product; g_dlcAnswerN = n + 1; }
+        os_unfair_lock_unlock(&g_dlcLock);
+        return;
+    }
+    if (g_galaxyIsDlcOwned) g_galaxyIsDlcOwned(self, product, listener);
+}
+static void MSDeliverDlcAnswers(void) {
+    if (!g_dlcAnswerN) return;
+    __typeof__(g_dlcAnswers[0]) a[8];
+    os_unfair_lock_lock(&g_dlcLock);
+    int n = g_dlcAnswerN; memcpy(a, g_dlcAnswers, sizeof a); g_dlcAnswerN = 0;
+    os_unfair_lock_unlock(&g_dlcLock);
+    for (int i = 0; i < n; i++) {         /* IIsDlcOwnedListener: vtable +0x10 = OnDlcCheckSuccess(productID, owned) */
+        void (*success)(void *, unsigned long long, bool) = (*(void (***)(void *, unsigned long long, bool))a[i].listener)[2];
+        success(a[i].listener, a[i].product, true);
+        MSLogf(@"GOG Galaxy: DLC %llu -> owned", a[i].product);
+    }
+}
+static void MSPatchGalaxyDLC(const struct mach_header *mh) {
+    if ([MSConfig()[@"GalaxyDLC"] isEqual:@NO]) { MSLogf(@"GOG Galaxy: DLC answers left to Galaxy (GalaxyDLC = NO)"); return; }
+    uintptr_t base = (uintptr_t)mh, inst = base + 0x193ad4, own = base + 0x19439c;   /* AppsFacade::IsDlcInstalled / IsDlcOwned */
+    const uint32_t *ci = (const uint32_t *)inst, *co = (const uint32_t *)own;
+    if (ci[0] != 0xa9ba6ffc || ci[1] != 0xa90167fa || co[0] != 0xa9ba6ffc || co[1] != 0xa90167fa) {
+        MSLogf(@"GOG Galaxy: unexpected libGalaxy code - DLC answers not patched"); return;
+    }
+    unsigned long sz = 0; int n = 0;
+    uint8_t *sec = getsectiondata((const struct mach_header_64 *)mh, "__DATA_CONST", "__const", &sz);
+    for (unsigned long o = 0; sec && o + 16 <= sz; o += 8) {
+        uintptr_t *slot = (uintptr_t *)(sec + o);
+        if (slot[0] != inst || slot[1] != own) continue;
+        vm_address_t pg = (vm_address_t)slot & ~(vm_address_t)0x3fff, end = ((vm_address_t)(slot + 2) + 0x3fff) & ~(vm_address_t)0x3fff;
+        if (vm_protect(mach_task_self(), pg, end - pg, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) continue;
+        g_galaxyIsDlcInstalled = (BOOL (*)(void *, unsigned long long))inst; g_galaxyIsDlcOwned = (void (*)(void *, unsigned long long, void *))own;
+        slot[0] = (uintptr_t)ms_galaxyIsDlcInstalled; slot[1] = (uintptr_t)ms_galaxyIsDlcOwned; n++;
+        vm_protect(mach_task_self(), pg, end - pg, FALSE, VM_PROT_READ);
+    }
+    MSLogf(@"GOG Galaxy: DLC ownership answered by CyPort (%d vtable(s) patched, Phantom Liberty data %@)", n, MSPhantomLibertyOnDisk() ? @"found" : @"not found");
+}
 static void ms_galaxyProcessData(void) {
+    MSDeliverDlcAnswers();
     static void (*real)(void); static int allow = -1;
     if (allow < 0) {
         allow = [MSConfig()[@"GalaxyProcessData"] boolValue];
@@ -7683,7 +8641,9 @@ static void ms_galaxyProcessData(void) {
    its GOT slot holding libGalaxy's ProcessData is pointed at ms_galaxyProcessData. */
 #include <mach-o/getsect.h>
 static void MSPatchGalaxy(const struct mach_header *mh, intptr_t slide) {
-    Dl_info di; if (!dladdr(mh, &di) || !di.dli_fname || !strstr(di.dli_fname, "libGameServicesGOG")) return;
+    Dl_info di; if (!dladdr(mh, &di) || !di.dli_fname) return;
+    if (strstr(di.dli_fname, "/libGalaxy.dylib")) { MSPatchGalaxyDLC(mh); return; }
+    if (!strstr(di.dli_fname, "libGameServicesGOG")) return;
     void *h = dlopen("@rpath/libGalaxy.dylib", RTLD_LAZY | RTLD_NOLOAD);
     void *real = h ? dlsym(h, "_ZN6galaxy3api11ProcessDataEv") : NULL;
     if (!real) { MSLogf(@"GOG Galaxy: ProcessData not found - not patched"); return; }
