@@ -5941,6 +5941,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
         [self.layer addSublayer:c.shape];
         c.accent = [CAShapeLayer layer]; c.accent.fillColor = UIColor.clearColor.CGColor; c.accent.lineWidth = 1.3; c.accent.lineCap = kCALineCapSquare;
         [self.layer addSublayer:c.accent];
+        for (CALayer *l in @[ c.shape, c.accent ]) { l.shouldRasterize = YES; l.rasterizationScale = MSPhoneScreen().scale; }
         c.icon = [CALayer layer]; c.icon.contentsScale = MSPhoneScreen().scale; c.icon.contentsGravity = kCAGravityResizeAspect;
         [self.layer addSublayer:c.icon];
     }
@@ -5954,7 +5955,9 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
     _stickBase = [CAShapeLayer layer]; _stickKnob = [CAShapeLayer layer];
     _rBase = [CAShapeLayer layer]; _rKnob = [CAShapeLayer layer];
     _fBase = [CAShapeLayer layer]; _fKnob = [CAShapeLayer layer];
-    for (CAShapeLayer *l in @[ _stickBase, _stickKnob, _rBase, _rKnob, _fBase, _fKnob ]) [self.layer addSublayer:l];
+    for (CAShapeLayer *l in @[ _stickBase, _stickKnob, _rBase, _rKnob, _fBase, _fKnob ]) {
+        [self.layer addSublayer:l]; l.shouldRasterize = YES; l.rasterizationScale = MSPhoneScreen().scale;   /* see msPlace */
+    }
     _fBase.hidden = _fKnob.hidden = YES;
     for (CAShapeLayer *l in @[ _stickBase, _rBase, _fBase ]) {
         l.fillColor = [UIColor colorWithRed:0.03 green:0.06 blue:0.11 alpha:0.28].CGColor;
@@ -6125,16 +6128,22 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
     else { if (_rTouch) { _rTouch = nil; g_rStickHeld = NO; MSPadSetStick(g_pad.rightThumbstick, 0, 0); } _fBase.hidden = _fKnob.hidden = YES; }
     [CATransaction commit];
 }
+/* Each control's layers have their own small frame (path in local coordinates) and are rasterized: iOS composites the
+   controls over the game every frame, and glows (layer shadows) were rendered off screen again each time - GPU time
+   taken from the game. Rasterized, a control is drawn once per change (press / release / move in the editor) and
+   then only pasted. */
 - (void)msPlace:(MSCtl *)c {
+    CGFloat m = c.r + 14; CGRect fr = CGRectMake(c.center.x - m, c.center.y - m, 2 * m, 2 * m); CGPoint lc = CGPointMake(m, m);
+    c.shape.frame = fr; c.accent.frame = fr;
     if (_classic) {                  /* CyPort 1.7: a plain circle with its label */
-        c.shape.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(c.center.x - c.r, c.center.y - c.r, 2 * c.r, 2 * c.r)].CGPath;
+        c.shape.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(m - c.r, m - c.r, 2 * c.r, 2 * c.r)].CGPath;
         c.shape.shadowPath = NULL; c.accent.path = NULL;
         c.icon.frame = CGRectMake(c.center.x - c.r, c.center.y - c.r, 2 * c.r, 2 * c.r);
         [self msPaint:c]; return;
     }
-    CGPathRef frame = MSCyberFramePath(c.center, c.r).CGPath;
+    CGPathRef frame = MSCyberFramePath(lc, c.r).CGPath;
     c.shape.path = frame; c.shape.shadowPath = frame;
-    c.accent.path = MSCyberAccentPath(c.center, c.r).CGPath;
+    c.accent.path = MSCyberAccentPath(lc, c.r).CGPath;
     c.icon.frame = CGRectMake(c.center.x - c.r, c.center.y - c.r, 2 * c.r, 2 * c.r);
     [self msPaint:c];
 }
@@ -6215,8 +6224,8 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
        GPU time the game was short of, and the sticks trailed the thumb. Callers disable implicit animations. */
     double cacheKey = r + (_classic ? 10000 : 0);
     if ([[b valueForKey:@"msR"] doubleValue] != cacheKey && _classic) {     /* CyPort 1.7: plain circles */
-        b.bounds = CGRectZero; b.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(-r, -r, 2 * r, 2 * r)].CGPath; b.shadowPath = NULL;
-        CGFloat kr = r * 0.45; k.bounds = CGRectZero; k.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(-kr, -kr, 2 * kr, 2 * kr)].CGPath; k.shadowPath = NULL;
+        CGFloat bm = r + 12; b.bounds = CGRectMake(-bm, -bm, 2 * bm, 2 * bm); b.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(-r, -r, 2 * r, 2 * r)].CGPath; b.shadowPath = NULL;
+        CGFloat kr = r * 0.45, km = kr + 12; k.bounds = CGRectMake(-km, -km, 2 * km, 2 * km); k.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(-kr, -kr, 2 * kr, 2 * kr)].CGPath; k.shadowPath = NULL;
         [b setValue:@(cacheKey) forKey:@"msR"];
     }
     if ([[b valueForKey:@"msR"] doubleValue] != cacheKey) {
@@ -6227,13 +6236,13 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
         [bp moveToPoint:CGPointMake(0, s)]; [bp addLineToPoint:CGPointMake(0, s - tk)];
         [bp moveToPoint:CGPointMake(-s, 0)]; [bp addLineToPoint:CGPointMake(-s + tk, 0)];
         [bp moveToPoint:CGPointMake(s, 0)]; [bp addLineToPoint:CGPointMake(s - tk, 0)];
-        b.bounds = CGRectZero; b.path = bp.CGPath; b.shadowPath = MSCyberFramePath(CGPointZero, r).CGPath;
+        CGFloat bm = r + 12; b.bounds = CGRectMake(-bm, -bm, 2 * bm, 2 * bm); b.path = bp.CGPath; b.shadowPath = MSCyberFramePath(CGPointZero, r).CGPath;
         /* Chamfered octagon knob with center crosshair */
         CGFloat kr = r * 0.42, ch = fmax(3.5, kr * 0.28);
         UIBezierPath *kpth = MSCyberFramePath(CGPointZero, kr);
         [kpth moveToPoint:CGPointMake(-ch, 0)]; [kpth addLineToPoint:CGPointMake(ch, 0)];
         [kpth moveToPoint:CGPointMake(0, -ch)]; [kpth addLineToPoint:CGPointMake(0, ch)];
-        k.bounds = CGRectZero; k.path = kpth.CGPath; k.shadowPath = MSCyberFramePath(CGPointZero, kr).CGPath;
+        CGFloat km = kr + 12; k.bounds = CGRectMake(-km, -km, 2 * km, 2 * km); k.path = kpth.CGPath; k.shadowPath = MSCyberFramePath(CGPointZero, kr).CGPath;
         [b setValue:@(cacheKey) forKey:@"msR"];
     }
     if (!CGPointEqualToPoint(b.position, p)) b.position = p;
