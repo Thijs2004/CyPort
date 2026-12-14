@@ -661,7 +661,7 @@ private struct LauncherView: View {
                     }
                     .id(LFocus.touchStyle)
                     switchRow(.rightStick, "Right stick for the camera", icon: "circle.circle", isOn: $rightStick,
-                              note: rightStick ? "A fixed right thumbstick turns the camera (on foot; in a car the right side is for driving). The rest of the right side still looks around." : "Off: the right side of the screen is the camera (Touch camera above).")
+                              note: rightStick ? "Only the fixed right thumbstick turns the camera (no dragging on the screen to look). In a car the stick goes away and the right side looks around again." : "Off: the right side of the screen is the camera (Touch camera above).")
                     switchRow(.touchHaptics, "Touch vibration", icon: "hand.tap", isOn: $touchHaptics,
                               note: touchHaptics ? "A short tap on each on-screen button press." : "Off: on-screen buttons are silent.")
                     switchRow(.silentSound, "Sound in silent mode", icon: "speaker.wave.2", isOn: $silentModeSound,

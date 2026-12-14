@@ -6324,7 +6324,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
             _moveTouch = t; _moveOrigin = [self msNear:p to:_lHome r:g_stickR + 25] ? _lHome : p;
             _stickT0 = t.timestamp; _stickP0 = p; _stickMax = 0;
             [self msLeftStick:p];
-        } else if (!_lookTouch && !_rTouch) {
+        } else if (!_lookTouch && !_rTouch && _rHome.x < -500) {     /* with the right stick on screen only the stick looks around */
             _lookTouch = t; _lookLast = p; _lookT = t.timestamp; _lookX = _lookY = 0;
             if (MSLookMode() == 2 && g_pad) { _lookC = p; _rBase.opacity = _rKnob.opacity = 1; [self msLookStick:p]; }
         }
@@ -6338,7 +6338,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
         if (t == _rTouch) _rMax = MAX(_rMax, hypot(p.x - _rP0.x, p.y - _rP0.y));
         if (t == _shootTouch) {
             /* Dragging the shoot finger in Gun mode aims the camera without letting go of RT or Auto-ADS */
-            if (!_lookTouch && !_rTouch) {
+            if (!_lookTouch && !_rTouch && _rHome.x < -500) {         /* drag-to-aim on FIRE: not with the right stick on screen */
                 if (!_shootAiming && hypot(p.x - _shootStart.x, p.y - _shootStart.y) > 4) {
                     _shootAiming = YES;
                     if (MSLookMode() == 2 && g_pad) { _lookC = p; _rBase.opacity = _rKnob.opacity = 1; }
