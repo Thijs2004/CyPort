@@ -2323,7 +2323,11 @@ static void MSWriteStreamingIni(void) {
         if (trim > 1) [off addObjectsFromArray:@[ @"DistantVolFog", @"VolumetricClouds", @"DistantGI", @"ScreenSpaceReflection",
                                                    @"ScreenSpacePlanarReflection", @"Bloom", @"DepthOfField", @"MotionBlur",
                                                    @"ChromaticAberration", @"FilmGrain", @"Vignette", @"ImageBasedFlares",
-                                                   @"DistantShadows", @"ContactShadows" ]];
+                                                   @"DistantShadows", @"ContactShadows",
+                                                   /* 2026-12: shadows of street lamps / signs (the ~20 64x64 + 12 128x128 shadow
+                                                      passes per city frame), heat haze and screen-space rain, skin
+                                                      subsurface scattering - all drawn every frame */
+                                                   @"LocalShadows", @"ScreenSpaceHeatHaze", @"ScreenSpaceRain", @"CharacterSubsurfaceScattering" ]];
         [ini appendFormat:@"; Extra performance: %@\n[Developer/FeatureToggles]\n", trim > 1 ? @"Potato" : @"Lighter"];
         for (NSString *k in off) [ini appendFormat:@"%@ = false\n", k];
         MSLogf(@"extra performance: %@ - off: %@", trim > 1 ? @"Potato" : @"Lighter", [off componentsJoinedByString:@", "]);
@@ -3004,7 +3008,10 @@ static double MSFitMemSizeGB(void) {
     task_vm_info_data_t v; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n) != KERN_SUCCESS) return 0;
     g_memLimitGB = (avail + v.phys_footprint) / 1073741824.0;
-    double gb = fmin(fmin(g_memLimitGB + 1.0, MSCfgD(@"MemoryFitMaxGB", MSHeadroomOn() ? 6 : 7)), real / 1073741824.0);
+    /* a 6 GB limit (8 GB phones): +0.5 instead of +1 - told 7 GB the game planned close to the limit (5.86 GB peaks
+       measured, a stream of iOS memory warnings from 4.9 GB on); 6.5 GB keeps its budgets ~0.4 GB lower */
+    double over = g_memLimitGB <= 6.5 ? MSCfgD(@"MemoryFitOverGB", 0.5) : 1.0;
+    double gb = fmin(fmin(g_memLimitGB + over, MSCfgD(@"MemoryFitMaxGB", MSHeadroomOn() ? 6 : 7)), real / 1073741824.0);
     gb = fmax(floor(gb * 4) / 4, 4);
     fit = gb;
     MSLogf(@"memory: iOS lets this app use ~%.2f GB of the phone's %.1f GB; the game is told %.2f GB", g_memLimitGB, real / 1073741824.0, gb);

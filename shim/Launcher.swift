@@ -613,7 +613,7 @@ private struct LauncherView: View {
                         .padFocus(on(.graphicsTrim), radius: 9)
                         Text(["Off: the graphics are what the game's own settings say.",
                               "Turns off effects the game's Low still draws: volumetric fog, ambient occlusion, sharpening. Clouds and lighting stay.",
-                              "Also no clouds, distant light bounce, reflections, bloom, blur, film effects, distant and contact shadows. Flatter picture, most FPS."][graphicsTrim])
+                              "Also no clouds, distant light bounce, reflections, bloom, blur, film effects, lamp and sign shadows, distant and contact shadows, heat haze, rain on screen. Flatter picture, most FPS."][graphicsTrim])
                             .font(.caption).foregroundStyle(.white.opacity(0.5)).frame(width: 300, alignment: .leading)
                             .fixedSize(horizontal: false, vertical: true)
                     }
