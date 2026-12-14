@@ -1,5 +1,7 @@
 # Cyberpunk 2077 (GOG Mac build 2.3.1) – iOS feasibility analysis
 
+> Historical notes for the initial GOG Mac 2.3.1 investigation. See [current compatibility](COMPATIBILITY.md) for device, build and storage requirements.
+
 Source: the user's own GOG copy, `Cyberpunk2077.app` (analysis only, read-only; no files modified).
 
 ## Binary facts (measured)
