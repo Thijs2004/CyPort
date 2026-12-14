@@ -611,7 +611,7 @@ private struct LauncherView: View {
                         Text(["Off: the graphics are what the game's own settings say.",
                               "Turns off effects the game's Low still draws: volumetric fog, ambient occlusion, sharpening. Clouds and lighting stay.",
                               "Also no clouds, distant light bounce, reflections, bloom, blur, film effects, lamp and sign shadows, distant and contact shadows, heat haze, rain on screen. Flatter picture, more FPS.",
-                              "Potato and no sun shadows either - the biggest GPU cost Potato leaves. Flattest picture, most FPS."][min(max(graphicsTrim, 0), 3)])
+                              "Potato, and no sun shadows or bullet holes / blood marks either - the biggest GPU costs Potato leaves, and the drops in fights. Flattest picture, most FPS."][min(max(graphicsTrim, 0), 3)])
                             .font(.caption).foregroundStyle(.white.opacity(0.5)).frame(width: 300, alignment: .leading)
                             .fixedSize(horizontal: false, vertical: true)
                     }

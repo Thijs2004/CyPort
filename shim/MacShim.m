@@ -2330,7 +2330,9 @@ static void MSWriteStreamingIni(void) {
                                                    @"LocalShadows", @"ScreenSpaceHeatHaze", @"ScreenSpaceRain", @"CharacterSubsurfaceScattering" ]];
         /* 3 = Lowest: no sun shadows either - on Potato the cascade map (2048x2048) was still loaded + stored ~6 times a
            frame (~190 MB of memory traffic, log 2026-12-14) */
-        if (trim > 2) [off addObject:@"CascadeShadows"];
+        /* ... and dynamic decals (bullet holes, blood, scorch marks): in heavy frames they added up to ~38 pairs of
+           full-screen G-buffer passes (log 2026-12-14: 39 ms frames, ~250 MB extra traffic) - the FPS drops in fights */
+        if (trim > 2) [off addObjectsFromArray:@[ @"CascadeShadows", @"DynamicDecals" ]];
         NSString *tier = trim > 2 ? @"Lowest" : trim > 1 ? @"Potato" : @"Lighter";
         [ini appendFormat:@"; Extra performance: %@\n[Developer/FeatureToggles]\n", tier];
         for (NSString *k in off) [ini appendFormat:@"%@ = false\n", k];
