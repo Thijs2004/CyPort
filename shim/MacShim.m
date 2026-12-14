@@ -6249,7 +6249,9 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
     /* the drawn sticks always work (the game doesn't reliably lock the pointer or hide the cursor in gameplay); a quick
        tap on one in a menu is passed on to the game as a click, so menu items under them stay usable */
     if ([self msNear:p to:_lHome r:85] || [self msNear:p to:_rHome r:_rR + 25]) return self;
-    return g_pointerLocked ? self : nil;
+    /* gameplay: the whole screen is ours. The game doesn't always lock the pointer in gameplay, but it hides the cursor -
+       before, the move stick then only started on its drawn ring, not on the rest of the left side */
+    return g_pointerLocked || g_cursorHidden ? self : nil;
 }
 - (void)msSyncDpad {
     int x = 0, y = 0; for (MSCtl *c in _ctls) if (c.touch) { x += c.dpadX; y += c.dpadY; }
@@ -6307,9 +6309,11 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
             [self msPaint:c]; [self msFeel]; continue;
         }
         if (!_rTouch && [self msNear:p to:_rHome r:_rR + 25]) { _rTouch = t; _stickT0 = t.timestamp; _stickP0 = p; _stickMax = 0; [self msRightStick:p]; continue; }
-        if (p.x < self.bounds.size.width * 0.45) {
+        if (p.x < self.bounds.size.width * 0.45 || [self msNear:p to:_lHome r:85]) {    /* the editor may have put the stick further right */
             if (_moveTouch) continue;
-            _moveTouch = t; _moveOrigin = [self msNear:p to:_lHome r:85] ? _lHome : p;   /* on the stick: centred; elsewhere: it follows the thumb */
+            /* like the camera stick: centred where the thumb lands (on the drawn stick or anywhere on the left side), then
+               it follows the thumb past its ring, anywhere on the screen; it goes back home when the thumb lifts */
+            _moveTouch = t; _moveOrigin = p;
             _stickT0 = t.timestamp; _stickP0 = p; _stickMax = 0;
             [CATransaction begin]; [CATransaction setDisableActions:YES];
             [self msDrawStick:_stickBase knob:_stickKnob at:_moveOrigin offset:CGPointZero r:g_stickR];
