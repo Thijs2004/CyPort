@@ -318,7 +318,7 @@ private struct LauncherView: View {
     @AppStorage("CyPortPhoneRumble") private var phoneRumble = true
     /// read by the shim (MSHeadroomOn): the game is told 6 GB of RAM and at most 5 GB for the GPU (long sessions on 12 GB phones)
     @AppStorage("CyPortMemoryHeadroom") private var memoryHeadroom = false
-    /// read by the shim (MSWriteStreamingIni): 0 the game's own effects, 1 Lighter, 2 Potato, 3 Lowest (no sun shadows) - effects the game's menu
+    /// read by the shim (MSWriteStreamingIni): 0 the game's own effects, 1 Lighter, 2 Potato - effects the game's menu
     /// can't turn off, switched off in engine/config/platform/mac/user.ini at Play
     @AppStorage("CyPortGraphicsTrim") private var graphicsTrim = 0
     /// read by the shim (user.ini at Play): parked cars on 30 % of spots instead of 80 %; textures at screen sharpness
@@ -349,7 +349,7 @@ private struct LauncherView: View {
         case .memoryHeadroom: flip($memoryHeadroom)
         case .fewerCars: flip($fewerCars)
         case .lighterTextures: flip($lighterTextures)
-        case .graphicsTrim: graphicsTrim = k == .a ? (graphicsTrim + 1) % 4 : max(0, min(3, graphicsTrim + (k == .right ? 1 : -1)))
+        case .graphicsTrim: graphicsTrim = k == .a ? (graphicsTrim + 1) % 3 : max(0, min(2, graphicsTrim + (k == .right ? 1 : -1)))
         case .phoneRumble: flip($phoneRumble)
         case .vibration: flip($vibration)
         case .triggers: flip($adaptiveTriggers)
@@ -603,15 +603,13 @@ private struct LauncherView: View {
                             Text("Game").tag(0)
                             Text("Lighter").tag(1)
                             Text("Potato").tag(2)
-                            Text("Lowest").tag(3)
                         }
                         .pickerStyle(.segmented)
                         .frame(width: 300)
                         .padFocus(on(.graphicsTrim), radius: 9)
                         Text(["Off: the graphics are what the game's own settings say.",
                               "Turns off effects the game's Low still draws: volumetric fog, ambient occlusion, sharpening. Clouds and lighting stay.",
-                              "Also no clouds, distant light bounce, reflections, bloom, blur, film effects, lamp and sign shadows, distant and contact shadows, heat haze, rain on screen. Flatter picture, more FPS.",
-                              "Potato, and no sun shadows or bullet holes / blood marks either - the biggest GPU costs Potato leaves, and the drops in fights. Flattest picture, most FPS."][min(max(graphicsTrim, 0), 3)])
+                              "Also no clouds, distant light bounce, reflections, bloom, blur, film effects, lamp and sign shadows, distant and contact shadows, heat haze, rain on screen. Flatter picture, most FPS."][min(max(graphicsTrim, 0), 2)])
                             .font(.caption).foregroundStyle(.white.opacity(0.5)).frame(width: 300, alignment: .leading)
                             .fixedSize(horizontal: false, vertical: true)
                     }

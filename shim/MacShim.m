@@ -756,6 +756,7 @@ __attribute__((constructor)) static void MSLookDragDefault(void) {
     NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
     if (![u boolForKey:@"CyPortLookDragDefault"]) { [u setInteger:0 forKey:@"CyPortLookMode"]; [u setBool:YES forKey:@"CyPortLookDragDefault"]; }
     if ([u integerForKey:@"CyPortLookMode"] == 1) [u setInteger:0 forKey:@"CyPortLookMode"];   /* Swipe is gone from the start screen: Drag */
+    if ([u integerForKey:@"CyPortGraphicsTrim"] > 2) [u setInteger:2 forKey:@"CyPortGraphicsTrim"];   /* "Lowest" is gone (it broke the game in cars): Potato */
 }
 static void MSLookFlushStick(double dt);
 static void MSPadFlushCoalesced(void);
@@ -2317,7 +2318,7 @@ static void MSWriteStreamingIni(void) {
        CyPort-Android (same Mac build, Adreno GPU): volumetric fog + clouds ~6.7 ms, SSAO + GI ~4.7 ms, post effects
        ~1.2 ms, screen-space reflections ~1 ms, the sharpening pass after TAA ~0.3 ms. GI off also saves ~150 MB of
        GPU memory. 1 = Lighter, 2 = Potato. */
-    long trim = (long)MSCfgD(@"GraphicsTrim", [NSUserDefaults.standardUserDefaults integerForKey:@"CyPortGraphicsTrim"]);
+    long trim = (long)MSCfgD(@"GraphicsTrim", [NSUserDefaults.standardUserDefaults integerForKey:@"CyPortGraphicsTrim"]); if (trim > 2) trim = 2;
     if (trim > 0) {
         NSMutableArray *off = [@[ @"VolumetricFog", @"SSAO", @"ConstrastAdaptiveSharpening" ] mutableCopy];    /* (sic: the engine's spelling) */
         if (trim > 1) [off addObjectsFromArray:@[ @"DistantVolFog", @"VolumetricClouds", @"DistantGI", @"ScreenSpaceReflection",
@@ -2328,12 +2329,9 @@ static void MSWriteStreamingIni(void) {
                                                       passes per city frame), heat haze and screen-space rain, skin
                                                       subsurface scattering - all drawn every frame */
                                                    @"LocalShadows", @"ScreenSpaceHeatHaze", @"ScreenSpaceRain", @"CharacterSubsurfaceScattering" ]];
-        /* 3 = Lowest: no sun shadows either - on Potato the cascade map (2048x2048) was still loaded + stored ~6 times a
-           frame (~190 MB of memory traffic, log 2026-12-14) */
-        /* ... and dynamic decals (bullet holes, blood, scorch marks): in heavy frames they added up to ~38 pairs of
-           full-screen G-buffer passes (log 2026-12-14: 39 ms frames, ~250 MB extra traffic) - the FPS drops in fights */
-        if (trim > 2) [off addObjectsFromArray:@[ @"CascadeShadows", @"DynamicDecals" ]];
-        NSString *tier = trim > 2 ? @"Lowest" : trim > 1 ? @"Potato" : @"Lighter";
+        /* (A "Lowest" level that also turned off CascadeShadows + DynamicDecals broke the game: getting into a car the
+           world stopped being drawn - 9 render passes a frame instead of ~100, log 2026-12-14. Those two stay on.) */
+        NSString *tier = trim > 1 ? @"Potato" : @"Lighter";
         [ini appendFormat:@"; Extra performance: %@\n[Developer/FeatureToggles]\n", tier];
         for (NSString *k in off) [ini appendFormat:@"%@ = false\n", k];
         MSLogf(@"extra performance: %@ - off: %@", tier, [off componentsJoinedByString:@", "]);
