@@ -361,9 +361,8 @@ private struct LauncherView: View {
         case .mixAudio: flip($mixAudio)
         case .touchStyle: touchStyle = k == .a ? 1 - touchStyle : (k == .right ? 1 : 0)                  // Cyberpunk (0) is on the left
         case .rightStick: flip($rightStick)
-        case .lookMode:                                                       // on screen: Drag (0), Stick (2), Swipe (1)
-            let order = [0, 2, 1], i = order.firstIndex(of: lookMode) ?? 0
-            lookMode = order[k == .a ? (i + 1) % 3 : max(0, min(2, i + (k == .right ? 1 : -1)))]
+        case .lookMode:                                                       // on screen: Drag (0), Stick (2)
+            lookMode = k == .a ? (lookMode == 0 ? 2 : 0) : (k == .right ? 2 : 0)
         case .sensitivity:
             guard k != .a else { return }
             let step = (rep ? 0.1 : 0.05) * (k == .right ? 1 : -1)
@@ -639,12 +638,11 @@ private struct LauncherView: View {
                         Picker("Touch camera", selection: $lookMode) {
                             Text("Drag").tag(0)
                             Text("Stick").tag(2)
-                            Text("Swipe").tag(1)
                         }
                         .pickerStyle(.segmented)
                         .frame(width: 300)
                         .padFocus(on(.lookMode), radius: 9)
-                        Text(lookMode == 0 ? "Drag on the right side: the camera follows your finger directly, like other mobile shooters." : lookMode == 2 ? "Right side is a floating stick: hold to keep turning. Same feel at any frame rate." : "Swipe the right side: the camera follows your finger's speed.")
+                        Text(lookMode == 0 ? "Drag on the right side: the camera follows your finger directly, like other mobile shooters." : "Right side is a floating stick: hold to keep turning. Same feel at any frame rate.")
                             .font(.caption).foregroundStyle(.white.opacity(0.5)).frame(width: 300, alignment: .leading)
                     }
                     .id(LFocus.lookMode)

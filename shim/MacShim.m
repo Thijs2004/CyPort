@@ -750,13 +750,12 @@ static int MSLookMode(void) {
     MSLogf(@"touch pad: camera = %@", m == 2 ? @"floating right stick" : m == 1 ? @"swipe" : @"drag (mouse look, resampled)");
     return m;
 }
-/* once, at app start (before the start screen reads it): Drag became the default camera; the old default (floating
-   stick) moves to it, a chosen Swipe stays */
+/* at app start (before the start screen reads it): Drag became the default camera, once; Swipe (finger speed -> right
+   stick) is folded into Drag - the game caps a stick's turn speed, so its sensitivity stopped mattering past a point */
 __attribute__((constructor)) static void MSLookDragDefault(void) {
     NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
-    if ([u boolForKey:@"CyPortLookDragDefault"]) return;
-    if ([u integerForKey:@"CyPortLookMode"] != 1) [u setInteger:0 forKey:@"CyPortLookMode"];
-    [u setBool:YES forKey:@"CyPortLookDragDefault"];
+    if (![u boolForKey:@"CyPortLookDragDefault"]) { [u setInteger:0 forKey:@"CyPortLookMode"]; [u setBool:YES forKey:@"CyPortLookDragDefault"]; }
+    if ([u integerForKey:@"CyPortLookMode"] == 1) [u setInteger:0 forKey:@"CyPortLookMode"];   /* Swipe is gone from the start screen: Drag */
 }
 static void MSLookFlushStick(double dt);
 static void MSPadFlushCoalesced(void);
@@ -768,6 +767,14 @@ static void MSLookAdd(CGPoint d) { os_unfair_lock_lock(&g_lookLock); g_lookPendi
    since the last frame" gave uneven steps - 2 samples one frame, 4 the next: the jank. Instead every touch sample is
    kept with its own timestamp, and each game frame gets the finger's path up to a moment a few ms back (LookResampleMs,
    default 8), interpolated between samples: equal time, equal share of the movement, nothing lost or added. */
+/* mouse units per finger point for the Drag camera: LookMouseScale (2) at the default Look sensitivity (1.5), in proportion
+   to the slider - read again at most every 0.5 s, so a change on the start screen always counts (it used to be read once) */
+static double MSLookSensitivity(void);
+static double MSDragScale(void) {
+    static double k, at; double now = CACurrentMediaTime();
+    if (!k || now - at > 0.5) { k = MSCfgD(@"LookMouseScale", 2.0) * MSLookSensitivity() / 1.5; at = now; }
+    return k;
+}
 typedef struct { double t, x, y; } MSLookSamp;
 static MSLookSamp g_lsBuf[256]; static int g_lsN; static double g_lsX, g_lsY, g_lsSentX, g_lsSentY;
 static void MSLookSampleAt(double t, CGPoint d) {                 /* any thread; d already scaled */
@@ -6387,8 +6394,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
                     if (MSLookMode() == 2 && g_pad) {
                         [self msLookStick:p];
                     } else {
-                        static double sScale; if (!sScale) sScale = MSCfgD(@"LookMouseScale", 2.0) * MSLookSensitivity();
-                        double k = g_lookStick ? 1 : sScale * _lookSpeed;
+                        double k = g_lookStick ? 1 : MSDragScale() * _lookSpeed;
                         CGPoint q = p; NSArray *cs = [e coalescedTouchesForTouch:t]; if (cs.count) q = [cs.lastObject locationInView:self];
                         if (g_lookStick) MSLookAdd(CGPointMake((q.x - _shootLast.x) * k, (q.y - _shootLast.y) * k));
                         else { CGPoint last = _shootLast; for (UITouch *c in cs.count ? cs : @[ t ]) { CGPoint r = [c locationInView:self]; MSLookSampleAt(c.timestamp, CGPointMake((r.x - last.x) * k, (r.y - last.y) * k)); last = r; } q = last; }
@@ -6407,8 +6413,7 @@ static UIImage *MSCyberRenderIconNow(MSCtl *c, BOOL on, BOOL sel, int mode) {
                frame; per-display-frame sampling gave a spike and then zeros = jerky camera); ~700 pt/s is full */
             {   /* camera swipe: finger movement is collected (coalesced touches, full touch rate) and handed to the game once
                    per game frame - as the right stick (default) or as mouse motion (LookMode = mouse) */
-                static double scale; if (!scale) scale = MSCfgD(@"LookMouseScale", 2.0) * MSLookSensitivity();
-                double k = g_lookStick ? 1 : scale * _lookSpeed;
+                double k = g_lookStick ? 1 : MSDragScale() * _lookSpeed;
                 CGPoint q = p; NSArray *cs = [e coalescedTouchesForTouch:t]; if (cs.count) q = [cs.lastObject locationInView:self];
                 if (g_lookStick) MSLookAdd(CGPointMake((q.x - _lookLast.x) * k, (q.y - _lookLast.y) * k));
                 else { CGPoint last = _lookLast; for (UITouch *c in cs.count ? cs : @[ t ]) { CGPoint r = [c locationInView:self]; MSLookSampleAt(c.timestamp, CGPointMake((r.x - last.x) * k, (r.y - last.y) * k)); last = r; } q = last; }
