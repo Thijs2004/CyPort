@@ -14,6 +14,12 @@
   labels (stored `FSR2` = MetalFX, stored `MetalFX` = FSR 3.1). Earlier CyPort builds wrote the wrong one; this one corrects it once
   on start. Pick MetalFX in the game's menu and it stays.
 - **Cloud saves:** CyPort's log lines start with `cloud:`. Replaced phone saves are in `saves-backup-<date>` next to the saves folder.
+- **Phantom Liberty doesn't show up (Steam / App Store copy):** fixed in 1.8 - CyPort adds the GOG description file the
+  game program needs and answers the DLC check itself. `archive/Mac/ep1` must be in the game folder (the in-app Steam
+  download now includes it).
+- **Mouse stops at the screen edges inside LiveContainer:** fixed in 1.8 (no tweak needed any more).
+- **Killed after long sessions with mods:** the log shows `memory: close to iOS's limit` with a breakdown; try without
+  big texture mods, and Memory headroom + Lighter textures.
 - **Game data rejected:** confirm that the files are from the Mac build and match the executable packaged in your IPA. See [supported Mac game builds](COMPATIBILITY.md#mac-game-builds).
 
 ## What to include in a bug report

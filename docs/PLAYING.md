@@ -6,13 +6,13 @@
 
 Start with the **Low** in-game preset, **MetalFX**, and a **30 FPS** in-game cap (Graphics → Maximum FPS). On the iPhone 16 Pro Max, start at **1434 × 660**. Use a lower resolution if the phone heats up or if frame times spike. Avoid charging while playing if heat is a problem.
 
-- **Extra performance → Lighter** reduces fog, ambient occlusion and sharpening. **Potato** removes more effects, including reflections and some shadows.
+- **Extra performance → Lighter** reduces fog, ambient occlusion and sharpening. **Potato** removes more effects, including reflections, lamp and sign shadows, heat haze and rain on the screen.
 - **Fewer parked cars** reduces how much the game has to load and draw. **Lighter textures** reduces memory traffic.
 - **Smooth frame pacing** trades a higher peak frame rate for steadier delivery. Leave it on for your first run.
 - **Low-latency input** can make controls feel more responsive, but can cost FPS when the GPU is the limit.
 - Frame generation can improve displayed smoothness at the cost of some input delay. Compare it in the same scene with the phone at a similar temperature.
 
-[The v1.7 release notes](https://github.com/Thijs2004/CyPort/releases/tag/v1.7#tips-for-more-fps) describe the upstream iPhone 16 Pro Max test. Treat that result as a starting point, not a device-wide benchmark.
+[The v1.8 release notes](https://github.com/Thijs2004/CyPort/releases/tag/v1.8) describe the upstream iPhone 16 Pro Max test. Treat that result as a starting point, not a device-wide benchmark.
 
 ## Launcher
 
@@ -27,21 +27,28 @@ Start with the **Low** in-game preset, **MetalFX**, and a **30 FPS** in-game cap
   `actual/target`.
 - **Low-latency input** (off by default) – the game reads your input only when at most one frame is still on the GPU, so controls
   react about a frame sooner. Costs a few FPS when the GPU is the limit.
-- **Look sensitivity** – how fast swiping turns the camera (0.25× – 4×).
+- **Look sensitivity** – how fast dragging (or the right stick) turns the camera (0.25× – 4×); changes apply right away.
+- **Touch controls look** – **Cyberpunk** (default: HUD buttons with the game's own icons; the layout changes by itself on foot,
+  with a gun, in a car and in car combat) or **Classic** (the round labelled buttons of CyPort 1.7, one layout).
+- **Right stick for the camera** (off by default) – a fixed right thumbstick turns the camera instead of dragging on the screen.
 - When you change a setting in-game that needs a restart, CyPort offers to quit; just open it again.
 - First launch uses the lowest graphics settings. With smooth frame pacing on (the default) it also sets VSync and Maximum FPS
   to Off, so smooth pacing picks the frame rate; after that, whatever you set in the game is kept.
 
 ## Controls
 
-- **On-screen gamepad** (Xbox layout): left stick (fixed, or touch anywhere on the left half), **swipe on the right half to look**,
-  A / B / X / Y, LB / LT / RB / RT, L3 / R3, d-pad, View / Menu, plus Esc / Space / Enter keys. 🎮 hides/shows the pad.
+- **On-screen gamepad** (Xbox layout): left stick (it stays in place; touch it, or anywhere on the left half), **drag on the
+  right half to look** (the camera follows your finger directly, like other mobile shooters), A / B / X / Y, LB / LT / RB / RT,
+  L3 / R3, d-pad, View / Menu, plus Esc / Space / Enter keys. 🎮 hides/shows the pad.
+- **Layouts that follow the game** (Cyberpunk look): on foot; **with a gun** (big FIRE on RT, holding it also aims down sights,
+  dragging it aims); **in a car** (GAS / BRAKE in the corner, handbrake, exit, horn); **car combat** (FIRE / AIM / RELOAD while
+  driving). With **Right stick for the camera** on, only the stick looks around (on foot); in a car the right side looks again.
   On an iPhone Duo the layout adapts to each screen: two thumb clusters low on each side (stick with LT · LB · L3 above it;
   X/Y/B/A with R3 · RB · RT above it), the d-pad and keys along the top, clear of the minimap, quick items, prompts, the
   camera and the status pill (`shim/PadLayout.c`, checked by `tools/test_pad_layout.sh`).
 - **Layout editor:** tap **✎** (top centre) during play. Drag any button or the move stick; **− / +** resize the one you
-  picked, **↺** goes back to the default layout, **✓** saves. Saved per screen size, so a folded and an unfolded Duo each
-  keep their own.
+  picked, **↺** goes back to the default layout, **✓** saves. Saved per screen size, per layout (foot / gun / car), per look and
+  with or without the right stick, so a folded and an unfolded Duo each keep their own.
 - **iPhone Duo:** the game fills whichever screen you play on. Folding or unfolding mid-game keeps the game's resolution
   and scales the picture to the new screen (thin black bars where the shapes differ). Held upright (folded or
   unfolded), the picture goes to the top and the controller to the space below it; the start screen turns upright too

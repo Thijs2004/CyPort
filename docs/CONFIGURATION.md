@@ -39,7 +39,7 @@ CyPort reads overrides from `Documents/Cyberpunk 2077/macshim.plist`. Use the la
 | `AudioPools` = NO | don't wrap the per-tick AVAudio setters (`setPosition:`, `setVolume:`...) in an autorelease pool. Wwise's audio thread never drains one, so without it autoreleased memory piles up for the whole session |
 | `WorkerSampler` = YES | worker-thread profile in the log every ~60 s (pauses the workers briefly – causes a hitch) |
 | `GPUSampler` = NO, `ConsoleLog` = YES | no GPU busy-time lines / also send the log to the system console |
-| `MemSizeGB` (number) | the RAM size the game is told (it sizes its memory budgets from it). Default: iOS's per-app limit + 1 GB, at most 7 GB (`MemoryFitMaxGB`), so the game stays under the limit; `MemoryFit` = NO = the real size |
+| `MemSizeGB` (number) | the RAM size the game is told (it sizes its memory budgets from it). Default: iOS's per-app limit + 1 GB (+0.5 GB on a ~6 GB limit), at most 7 GB (`MemoryFitMaxGB`), so the game stays under the limit; `MemoryFit` = NO = the real size |
 | `PadPoll` = NO, `PadCoalesce` = NO | controller sticks / triggers: don't read them once per frame / hand every report to the game unmerged |
 | `PadRumbleLimit` = NO | controller rumble (2.5): send every update the game makes (no merging, no "start now") – the old late / too-long rumble |
 | `PhoneRumble` = NO | no phone rumble with touch controls (start screen: Phone vibration) |
@@ -47,6 +47,12 @@ CyPort reads overrides from `Documents/Cyberpunk 2077/macshim.plist`. Use the la
 | `MacOS26` = YES/NO | the game is told macOS 26, which unlocks Apple's MetalFX frame generation (start screen: Apple frame generation) |
 | `GPUBudgetGB` (number), `GPUBudgetFit` = YES | tell the game less GPU memory than Metal recommends (off by default: smaller GPU heaps can make the game crash itself) |
 | `CompactPools` = YES / NO | force / never use the small-address-space memory layout (used automatically without extended virtual addressing, e.g. a free Apple ID) |
+| `TouchStyle` = cyberpunk / classic, `RightStick` = YES / NO | override the start screen's Touch controls look / Right stick for the camera |
+| `LookMode` = drag / stick / swipe | camera on the right half (default drag; the others are test aids) |
+| `LookStickCurve` (default 0.7), `LookResampleMs` (default 8), `LookMouseScale` (default 2) | camera stick response curve / drag smoothing delay / drag speed at the default sensitivity |
+| `GalaxyDLC` = NO | leave the Phantom Liberty ownership check to GOG Galaxy (it fails without a Galaxy client) |
+| `LCPointerLock` = NO | inside LiveContainer, don't answer pointer lock / home indicator for LiveContainer's window |
+| `MemoryFitOverGB` (default 0.5) | on a ~6 GB per-app limit, how much more RAM than the limit the game is told |
 | `ResMode` (0–7), `AutoPlay`, `AutoKeys` | testing aids |
 
 Logs: *Files → On My iPhone → CyPort → `macshim.log`* (and `game_output.log`, the engine's own output).
