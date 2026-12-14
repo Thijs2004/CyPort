@@ -30,7 +30,7 @@ struct StoreError: LocalizedError {
 // MARK: - the game
 
 enum Game {
-    static let steamApp: UInt32 = 1091500
+    static let steamApp: UInt32 = 1091500, steamPhantomLiberty: UInt32 = 2138330
     static let gogProduct = "1423049311", gogPhantomLiberty = "1256837418"
     static let epicTitle = "cyberpunk 2077"
     /// the version the app's executable is (the Info.plist build.sh wrote from the game's own)
@@ -811,7 +811,7 @@ final class SteamStore: @unchecked Sendable {
         return out as Data
     }
 
-    struct Depot { let id: UInt32; let gid: UInt64; let name: String; let dlc: UInt32? }
+    struct Depot { let id: UInt32; let gid: UInt64; let name: String; let dlc: UInt32?; var app: UInt32 = Game.steamApp }
 
     /// the app's Mac depots (base game, owned DLC, English) from Steam's app info
     func macDepots(app: UInt32 = Game.steamApp) async throws -> (depots: [Depot], buildID: String) {
@@ -846,9 +846,9 @@ final class SteamStore: @unchecked Sendable {
             guard (cfg?["lowviolence"]?.string ?? "0") != "1" else { continue }
             let pub = d["manifests"]?["public"]
             guard let gs = pub?["gid"]?.string ?? pub?.string, let gid = UInt64(gs) else { continue }
-            out.append(Depot(id: id, gid: gid, name: d["name"]?.string ?? k, dlc: d["dlcappid"]?.string.flatMap { UInt32($0) }))
+            out.append(Depot(id: id, gid: gid, name: d["name"]?.string ?? k, dlc: d["dlcappid"]?.string.flatMap { UInt32($0) }, app: app))
         }
-        storeLog("steam: Mac depots \(out.map { "\($0.id)\($0.dlc != nil ? "(dlc)" : "")" }.joined(separator: ",")), build \(build)")
+        storeLog("steam: app \(app) Mac depots \(out.map { "\($0.id)\($0.dlc != nil ? "(dlc)" : "")" }.joined(separator: ",")), build \(build)")
         guard !out.isEmpty else { throw StoreError("Steam lists no Mac download for Cyberpunk 2077.") }
         return (out, build)
     }
@@ -875,7 +875,14 @@ final class SteamStore: @unchecked Sendable {
 
     /// the whole download: every owned Mac depot's files, chunk by chunk
     func plan(progress: @escaping (String) -> Void) async throws -> DLPlan {
-        let (depots, build) = try await macDepots()
+        let (base, build) = try await macDepots()
+        var depots = base
+        // Phantom Liberty's Mac files are depots of the DLC's own app (2138330), not of the game's: without asking for it
+        // the download had only the base game (issue #33). Not owned / not listed: base game only, as before.
+        do {
+            let (dlc, _) = try await macDepots(app: Game.steamPhantomLiberty)
+            let have = Set(depots.map(\.id)); depots += dlc.filter { !have.contains($0.id) }
+        } catch { storeLog("steam: Phantom Liberty depots not listed (\(error.localizedDescription)) - base game only") }
         let servers = try await servers()
         storeLog("steam: \(servers.count) download servers")
         struct ChunkRef { let depot: UInt32; let sha: Data; let crc: UInt32; let size: Int; let csize: Int }
@@ -883,13 +890,13 @@ final class SteamStore: @unchecked Sendable {
         var ownedAny = false
         for d in depots {
             progress("Reading Steam depot \(d.id)…")
-            var kb = PBWriter(); kb.u(1, UInt64(d.id)); kb.u(2, UInt64(Game.steamApp))
+            var kb = PBWriter(); kb.u(1, UInt64(d.id)); kb.u(2, UInt64(d.app))
             let kr = try PBMessage(try await cm.call(.clientGetDepotDecryptionKey, kb).body)
             guard (kr.i32(1) ?? 2) == 1, let key = kr.data(3), key.count == 32 else {
                 storeLog("steam: depot \(d.id) not available to this account (result \(kr.i32(1) ?? 2))"); continue
             }
             keys[d.id] = key; if d.dlc == nil { ownedAny = true }
-            var cb = PBWriter(); cb.u(1, UInt64(Game.steamApp)); cb.u(2, UInt64(d.id)); cb.u(3, d.gid); cb.s(4, "public")
+            var cb = PBWriter(); cb.u(1, UInt64(d.app)); cb.u(2, UInt64(d.id)); cb.u(3, d.gid); cb.s(4, "public")
             let code = try await cm.service("ContentServerDirectory.GetManifestRequestCode#1", cb, authed: true).u(1) ?? 0
             var manifest: Data?
             var last: Error = StoreError("no server")
@@ -1439,11 +1446,26 @@ enum GameData {
     private static func mtime(_ u: URL) -> Int { Int(((try? FileManager.default.attributesOfItem(atPath: u.path)[.modificationDate]) as? Date)?.timeIntervalSince1970 ?? 0) }
     private static func exists(_ root: URL, _ p: String) -> Bool { FileManager.default.fileExists(atPath: root.appendingPathComponent(p).path) }
 
+    /// GOG's description of Phantom Liberty for the store layer (its archives, tweak database and GOG product). The game
+    /// programs in CyPort are GOG's and read only r6/publishing/mac/gog/; a Steam or App Store copy has its own store's
+    /// folder instead, so the game never learned the DLC exists (issue #33) and the start screen always showed one file
+    /// to update that no store but GOG can deliver. Written next to the game when it's missing.
+    static let gogAddonDescriptions = "r6/publishing/mac/gog/additional-content/addonDescriptions.xml"
+    private static let gogAddonDescriptionsData = Data(base64Encoded: "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiPz4NCjxwcm9kdWN0IGlkPSJFUDEiPg0KCTxhcmNoaXZlUHJlZml4PmVwMV88L2FyY2hpdmVQcmVmaXg+DQoJPGRsY1Jvb3RQYXRoPmVwMVxcPC9kbGNSb290UGF0aD4NCgk8dHdlYWtEQk5hbWU+dHdlYWtkYl9lcDE8L3R3ZWFrREJOYW1lPg0KCTxhcmNoaXZlQ2F0ZWdvcnk+MjwvYXJjaGl2ZUNhdGVnb3J5Pg0KCTx2ZW5kb3JCaW5kaW5ncz4NCgkJPGJpbmRpbmcgc3RvcmVmcm9udD0iZ29nIiBhcHBsaWNhdGlvbl9pZD0iMDQ0MjcwNTQ1MDAxN0E1MTUyNkMiIG9mZmVyX2RldGFpbHM9IjVEMDQzMTEyMUIwODYyNEExNDIzM0M2QjBGMUUzMTQ5NTU1OTU1NDgxNTMwM0Q1MTdDMUEwRTI1MzAyNzI0MUUzRDFFMkI0MjAwMDA0NjMyM0Q1ODUzMjUxMjBEMTQxNjVEMjQwMDA0NDY0MzRBIiByZWxlYXNlX2RhdGU9IjkxMTIwMTM0OTkyOTAwOTE1MjAiIGlzX2xvY2FsX3RpbWU9ImZhbHNlIi8+DQoJPC92ZW5kb3JCaW5kaW5ncz4NCjwvcHJvZHVjdD4NCjxwcm9kdWN0IGlkPSJRVUFEUkEiPg0KCTx2ZW5kb3JCaW5kaW5ncz4NCgkJPGJpbmRpbmcgc3RvcmVmcm9udD0iZ29nIiBhcHBsaWNhdGlvbl9pZD0iMDQ0NDcwNUI1ODA1NzQ1RDUyNjUiLz4NCgk8L3ZlbmRvckJpbmRpbmdzPg0KPC9wcm9kdWN0Pg0KDQo=")!
+    static func addStoreFiles(_ root: URL) {
+        let u = root.appendingPathComponent(gogAddonDescriptions)
+        guard exists(root, "archive"), !FileManager.default.fileExists(atPath: u.path) else { return }
+        try? FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if (try? gogAddonDescriptionsData.write(to: u, options: .atomic)) != nil { storeLog("game data: added GOG's Phantom Liberty description (\(gogAddonDescriptions))") }
+    }
+
     /// the files this folder should have: the base game, the voice languages it has, Phantom Liberty if it's there
     static func wanted(_ root: URL) -> [String: Entry] {
         guard let e = expected else { return [:] }
+        addStoreFiles(root)
         let ep1 = e.files.keys.contains { $0.hasPrefix("archive/Mac/ep1/") } && exists(root, "archive/Mac/ep1")
         return e.files.filter { p, f in
+            if p.hasPrefix("r6/publishing/") { return exists(root, p) }     // store-specific: added above, or the folder is read-only
             if f.group == "base" { return true }
             if f.group == "ep1" { return ep1 }
             return exists(root, p) && (!f.group.hasPrefix("ep1:") || ep1)          // a voice language that's installed
@@ -1543,6 +1565,9 @@ enum GameData {
             // A missing optional voice pack may be normal. Base files and the files of an installed
             // expansion must either already match the selected build or be available to repair.
             if f == nil && entry.group != "base" && entry.group != "ep1" { continue }
+            // Small config files can be store-specific (r6/publishing/mac/gog/ is GOG's alone): only the archives and
+            // the version files are required from every store.
+            if f == nil && !p.hasPrefix("archive/") && !versionFiles.contains(p) { continue }
             let st = stamp(root, p)
             if f == nil && cache[p] == st { continue } // previously verified for this build, possibly from another store
             let expectedSize = f?.size ?? entry.size
